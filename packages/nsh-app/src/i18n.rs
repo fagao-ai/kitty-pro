@@ -267,6 +267,7 @@ const ENGLISH: &[(&str, &str)] = &[
     // The settings page's own headings.
     ("流量走向", "Traffic"),
     ("接管方式", "Takeover"),
+    ("EasyTier 组网", "EasyTier network"),
     ("启动与终端", "Startup & terminal"),
     ("登录时启动", "Launch at login"),
     ("规则与订阅同步", "Rules & subscription sync"),
@@ -373,6 +374,53 @@ const ENGLISH: &[(&str, &str)] = &[
     ("全部流量走代理", "All traffic through the proxy"),
     ("全部直连，仅本机监听", "All direct, listening locally"),
     ("启用", "Enable"),
+    (
+        "Android 只能有一个 VPN。EasyTier 由 Kitty 的内核承载，无需再单独开启 EasyTier 的 VPN。",
+        "Android allows one VPN at a time. Kitty carries EasyTier inside its own core, so you \
+         do not need to enable a separate EasyTier VPN.",
+    ),
+    ("启用 EasyTier 组网", "Enable EasyTier network"),
+    ("已启用 · 保存后重新连接生效", "On · reconnect after saving"),
+    (
+        "关闭，不接入 EasyTier 网络",
+        "Off, not connected to the EasyTier network",
+    ),
+    ("网络名称", "Network name"),
+    ("例如 office", "e.g. office"),
+    ("网络密钥", "Network secret"),
+    ("可留空", "Optional"),
+    ("主机名", "Hostname"),
+    ("留空时使用系统主机名", "Uses the system hostname when empty"),
+    ("IPv4 地址", "IPv4 address"),
+    (
+        "如 10.144.0.10/24；留空则自动获取",
+        "e.g. 10.144.0.10/24; leave empty for DHCP",
+    ),
+    ("对端与路由", "Peers & routes"),
+    ("对端", "Peers"),
+    (
+        "每行一个，如 tcp://198.51.100.10:11010",
+        "One per line, e.g. tcp://198.51.100.10:11010",
+    ),
+    ("覆盖网段", "Overlay routes"),
+    (
+        "每行一个 CIDR；留空则使用 IPv4 所在网段",
+        "One CIDR per line; empty uses the IPv4 prefix",
+    ),
+    (
+        "保存后重新连接生效；此配置仅保存在本机，不参与云同步。",
+        "Takes effect after reconnecting. Stored on this device only and not included in cloud sync.",
+    ),
+    ("请填写 EasyTier 网络名称", "Enter the EasyTier network name"),
+    ("至少填写一个 EasyTier 对端", "Enter at least one EasyTier peer"),
+    (
+        "EasyTier IPv4 必须是带前缀的地址，如 10.144.0.10/24",
+        "EasyTier IPv4 must include a prefix, e.g. 10.144.0.10/24",
+    ),
+    (
+        "EasyTier 路由必须是 CIDR，如 10.144.0.0/24",
+        "EasyTier routes must be CIDR blocks, e.g. 10.144.0.0/24",
+    ),
     // Settings: sync card.
     ("WebDAV 地址", "WebDAV address"),
     ("S3 兼容", "S3 compatible"),
@@ -405,6 +453,7 @@ const ENGLISH: &[(&str, &str)] = &[
         "缓冲区 {} 条记录 · 当前显示 {} 条",
         "{} lines buffered, {} shown",
     ),
+    ("对端 {} · 网段 {}", "Peers {} · routes {}"),
     ("最多保留 {} 条", "holds at most {}"),
     (" · 采集失败：{}", " · collection failed: {}"),
     ("{} 条启用 · {} 条规则", "{} enabled · {} rules"),
@@ -1050,6 +1099,7 @@ mod tests {
             // proxy row, so it is not searchable by the words those two are named by.
             "接管方式 局域网 允许局域网 网络 scope",
             "接管方式 tun 局域网 允许局域网 系统代理 网络 权限 scope",
+            "EasyTier 组网 异地 局域网 内网 互联 虚拟网络 mesh 对端 节点 路由 easytier",
             "启动与终端 自动启动 开机 启动 登录 登录项 终端 autostart",
             "同步 云同步 备份 备份位置 远端 上传 下载 覆盖 webdav s3 bucket 拉取 推送 快照 配置 sync 存储 冲突",
             "更新 升级 版本 检查 下载 发布 发行 忽略 有新版本 update 自动检查 github",

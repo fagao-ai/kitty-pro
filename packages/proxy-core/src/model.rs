@@ -406,6 +406,62 @@ pub struct DnsOverride {
     pub server: String,
 }
 
+/// An EasyTier network carried by the embedded sing-box core.
+///
+/// Android permits one active `VpnService`. Running EasyTier as a second VPN
+/// therefore revokes one of the two; Kitty owns the only tunnel and dials the
+/// EasyTier overlay through a native outbound instead. `routes` says which
+/// destinations belong to that overlay, so private LAN traffic and the public
+/// internet keep using the normal rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct EasyTierSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub network_name: String,
+    #[serde(default)]
+    pub network_secret: String,
+    #[serde(default)]
+    pub hostname: String,
+    /// The virtual address in CIDR form, such as `10.144.0.10/24`.
+    #[serde(default)]
+    pub ipv4: String,
+    #[serde(default)]
+    pub peers: Vec<String>,
+    /// Overlay CIDRs routed to the EasyTier outbound. Empty means the prefix
+    /// from `ipv4`, when it has one, is used.
+    #[serde(default)]
+    pub routes: Vec<String>,
+}
+
+impl EasyTierSettings {
+    pub fn is_active(&self) -> bool {
+        self.enabled
+            && !self.network_name.trim().is_empty()
+            && self.peers.iter().any(|peer| !peer.trim().is_empty())
+    }
+
+    /// The CIDRs the config builder should route into the overlay. A missing
+    /// route list falls back to the network part of `ipv4`, which is the
+    /// address users already copy from EasyTier.
+    pub fn route_cidrs(&self) -> Vec<String> {
+        let mut routes = self
+            .routes
+            .iter()
+            .filter_map(|route| route.trim().parse::<ipnet::Ipv4Net>().ok())
+            .map(|network| network.trunc().to_string())
+            .collect::<Vec<_>>();
+        if routes.is_empty() {
+            if let Ok(prefix) = self.ipv4.trim().parse::<ipnet::Ipv4Net>() {
+                routes.push(prefix.trunc().to_string());
+            }
+        }
+        routes.sort();
+        routes.dedup();
+        routes
+    }
+}
+
 const fn default_dns_override_match() -> CustomRuleMatch {
     CustomRuleMatch::DomainSuffix
 }
@@ -517,6 +573,8 @@ pub struct ConnectionRequest {
     pub config_script: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub group_selections: HashMap<String, String>,
+    #[serde(default)]
+    pub easy_tier: EasyTierSettings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -602,6 +660,8 @@ pub struct AppProfile {
     pub config_script: String,
     #[serde(default)]
     pub group_selections: HashMap<String, String>,
+    #[serde(default)]
+    pub easy_tier: EasyTierSettings,
 }
 
 /// The portable part of a profile shared between devices.
@@ -747,6 +807,7 @@ impl Default for AppProfile {
             config_script_enabled: false,
             config_script: String::new(),
             group_selections: HashMap::new(),
+            easy_tier: EasyTierSettings::default(),
         }
     }
 }

@@ -1723,6 +1723,7 @@ mod tests {
             dns_overrides: Vec::new(),
             config_script: None,
             group_selections: Default::default(),
+            easy_tier: Default::default(),
         };
         let config = build_singbox_config(&request, &SingBoxOptions::default());
 
@@ -1745,6 +1746,7 @@ mod tests {
             dns_overrides: Vec::new(),
             config_script: None,
             group_selections: Default::default(),
+            easy_tier: Default::default(),
         };
         let config = build_singbox_config(&request, &SingBoxOptions::default());
         let direct_rule = config["dns"]["rules"]
@@ -1825,6 +1827,7 @@ mod tests {
             dns_overrides: Vec::new(),
             config_script: None,
             group_selections: Default::default(),
+            easy_tier: Default::default(),
         };
         let target_listener =
             TcpListener::bind(("127.0.0.1", 0)).expect("local HTTP listener should bind");

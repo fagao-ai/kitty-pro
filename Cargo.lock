@@ -2579,6 +2579,7 @@ name = "kitty-pro"
 version = "1.0.21"
 dependencies = [
  "api",
+ "ipnet",
  "nsh-base",
  "nsh-core",
  "nsh-engine",

@@ -6,8 +6,8 @@
 use crate::ui::theme::Tint;
 use api::{RouteDecision, RouteTargetKind};
 use proxy_core::{
-    CustomRuleAction, CustomRuleMatch, ParseReport, ProxyGroup, ProxyGroupKind, ProxyNode,
-    ProxyProtocol, Subscription, TunnelMode,
+    CustomRuleAction, CustomRuleMatch, EasyTierSettings, ParseReport, ProxyGroup, ProxyGroupKind,
+    ProxyNode, ProxyProtocol, Subscription, TunnelMode,
 };
 use std::collections::HashMap;
 
@@ -53,6 +53,64 @@ pub fn mode_label(mode: TunnelMode) -> &'static str {
         TunnelMode::Global => "全局模式",
         TunnelMode::Direct => "直连模式",
     }
+}
+
+/// This build can run the embedded EasyTier outbound. The browser channel
+/// cannot start a native core, so it does not offer a switch that could only
+/// fail.
+pub const EASY_TIER_SUPPORTED: bool = !cfg!(target_arch = "wasm32");
+
+/// One entry per line, with blank lines and surrounding spaces removed.
+pub fn easy_tier_lines(value: &str) -> Vec<String> {
+    value
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What stops an enabled EasyTier network from starting. Disabled settings may
+/// stay incomplete, because filling them in is what the form is for.
+pub fn easy_tier_problem(settings: &EasyTierSettings) -> Option<&'static str> {
+    if !settings.enabled {
+        return None;
+    }
+    if settings.network_name.trim().is_empty() {
+        return Some("请填写 EasyTier 网络名称");
+    }
+    if !settings.peers.iter().any(|peer| !peer.trim().is_empty()) {
+        return Some("至少填写一个 EasyTier 对端");
+    }
+    let ipv4 = settings.ipv4.trim();
+    if !ipv4.is_empty() && ipv4.parse::<ipnet::Ipv4Net>().is_err() {
+        return Some("EasyTier IPv4 必须是带前缀的地址，如 10.144.0.10/24");
+    }
+    if settings
+        .routes
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|route| !route.is_empty())
+        .any(|route| route.parse::<ipnet::Ipv4Net>().is_err())
+    {
+        return Some("EasyTier 路由必须是 CIDR，如 10.144.0.0/24");
+    }
+    None
+}
+
+/// The folded row's answer to "what is in there?"
+pub fn easy_tier_summary(settings: &EasyTierSettings, lang: crate::i18n::Lang) -> String {
+    let peers = settings
+        .peers
+        .iter()
+        .filter(|peer| !peer.trim().is_empty())
+        .count();
+    crate::i18n::fill_at(
+        lang,
+        "对端 {} · 网段 {}",
+        &[&peers, &settings.route_cidrs().len()],
+    )
 }
 
 pub fn core_state_label(state: &str) -> &'static str {
@@ -1521,6 +1579,7 @@ pub enum SettingsSection {
     Appearance,
     Mode,
     Scope,
+    EasyTier,
     Session,
     Sync,
     Updates,
@@ -1534,10 +1593,11 @@ impl SettingsSection {
     /// The one list: `visible_settings_sections` filters it and a test compares its length
     /// against the whole page, so a card cannot be added to the page and forgotten by the search
     /// (or the other way round, which reads as a card that never appears).
-    pub const ALL: [SettingsSection; 8] = [
+    pub const ALL: [SettingsSection; 9] = [
         SettingsSection::Appearance,
         SettingsSection::Mode,
         SettingsSection::Scope,
+        SettingsSection::EasyTier,
         SettingsSection::Session,
         SettingsSection::Sync,
         SettingsSection::Updates,
@@ -1558,7 +1618,7 @@ impl SettingsSection {
     /// the same shape: `cfg!` is fixed by the binary that runs the test, so another platform's
     /// page could never be asserted. [`SettingsSection::visible`] is the entry point that
     /// supplies it.
-    pub const fn available(self, login_item_supported: bool) -> bool {
+    pub const fn available(self, login_item_supported: bool, easy_tier_supported: bool) -> bool {
         match self {
             // `autostart::SUPPORTED` rather than `!is_phone()`: this card holds the login item
             // and nothing else, and that flag is what the row itself already obeys. The two are
@@ -1566,6 +1626,7 @@ impl SettingsSection {
             // gating on the platform would have rebuilt this bug one target over, as an empty
             // card on the page a browser shows.
             SettingsSection::Session => login_item_supported,
+            SettingsSection::EasyTier => easy_tier_supported,
             SettingsSection::Appearance
             | SettingsSection::Mode
             | SettingsSection::Scope
@@ -1603,6 +1664,9 @@ impl SettingsSection {
                     "接管方式 tun 局域网 允许局域网 系统代理 网络 权限 scope"
                 }
             }
+            SettingsSection::EasyTier => {
+                "EasyTier 组网 异地 局域网 内网 互联 虚拟网络 mesh 对端 节点 路由 easytier"
+            }
             // Only what the card still holds. 环境变量 and 命令行 came in with the clipboard
             // action, which the user asked off the page; leaving the words would surface a card
             // whose one row is a login switch, answering a question the page can no longer answer.
@@ -1630,17 +1694,28 @@ impl SettingsSection {
     /// platform cannot fill is not searchable either, and a search that offers a card the page
     /// then refuses to draw is the same bug wearing the search box's clothes.
     pub fn visible(self, keyword: &str) -> bool {
-        self.visible_on(keyword, is_phone(), crate::autostart::SUPPORTED)
+        self.visible_on(
+            keyword,
+            is_phone(),
+            crate::autostart::SUPPORTED,
+            EASY_TIER_SUPPORTED,
+        )
     }
 
     /// [`SettingsSection::visible`] with both platform facts passed in, for the same reason
     /// [`SettingsSection::available`] takes one.
-    pub fn visible_on(self, keyword: &str, is_phone: bool, login_item_supported: bool) -> bool {
+    pub fn visible_on(
+        self,
+        keyword: &str,
+        is_phone: bool,
+        login_item_supported: bool,
+        easy_tier_supported: bool,
+    ) -> bool {
         // An empty query matches everything, and matching is lowercased on both sides, so
         // `TUN` and `tun` behave the same. The direction matters: the *query* must appear
         // inside the card's words, so typing a whole sentence finds nothing rather than
         // matching its first word.
-        self.available(login_item_supported)
+        self.available(login_item_supported, easy_tier_supported)
             && (keyword.is_empty() || self.keywords(is_phone).contains(keyword))
     }
 }
@@ -2676,6 +2751,7 @@ mod group_tests {
             dns_overrides: Vec::new(),
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         };
         let options = proxy_core::SingBoxOptions::default();
         let proxy_default = |selections: HashMap<String, String>| {
@@ -2859,7 +2935,7 @@ mod diagnostics_tests {
         // page's list — it is just no longer pinned to a number that moves with the platform.
         let available = SettingsSection::ALL
             .iter()
-            .filter(|section| section.available(crate::autostart::SUPPORTED))
+            .filter(|section| section.available(crate::autostart::SUPPORTED, EASY_TIER_SUPPORTED))
             .count();
         assert_eq!(
             visible_settings_sections("").len(),
@@ -2926,23 +3002,95 @@ mod diagnostics_tests {
     #[test]
     fn a_card_with_no_row_is_not_drawn() {
         // Desktop: login item exists, card exists.
-        assert!(SettingsSection::Session.available(true));
+        assert!(SettingsSection::Session.available(true, true));
         // Phone and web: no login item, so no card — and no search hit for its words either.
-        assert!(!SettingsSection::Session.available(false));
-        assert!(!SettingsSection::Session.visible_on("启动与终端", true, false));
-        assert!(!SettingsSection::Session.visible_on("", true, false));
-        assert!(!SettingsSection::Session.visible_on("登录项", false, false));
+        assert!(!SettingsSection::Session.available(false, true));
+        assert!(!SettingsSection::Session.visible_on("启动与终端", true, false, true));
+        assert!(!SettingsSection::Session.visible_on("", true, false, true));
+        assert!(!SettingsSection::Session.visible_on("登录项", false, false, true));
         // Every other card survives everywhere: they hold rows no platform withholds.
         for section in SettingsSection::ALL {
             if section == SettingsSection::Session {
                 continue;
             }
             assert!(
-                section.available(false),
+                section.available(false, true),
                 "{section:?} vanished with no login item"
             );
-            assert!(section.available(true), "{section:?} missing on a desktop");
+            assert!(
+                section.available(true, true),
+                "{section:?} missing on a desktop"
+            );
         }
+    }
+
+    #[test]
+    fn easy_tier_is_offered_only_where_a_native_core_can_run() {
+        assert!(SettingsSection::EasyTier.available(false, true));
+        assert!(!SettingsSection::EasyTier.available(false, false));
+        assert!(SettingsSection::EasyTier.visible_on("mesh", true, false, true));
+        assert!(!SettingsSection::EasyTier.visible_on("mesh", true, false, false));
+    }
+
+    #[test]
+    fn easy_tier_drafts_are_trimmed_and_keep_their_order() {
+        assert_eq!(
+            easy_tier_lines(" tcp://one:11010\n\nudp://two:11010 \n"),
+            vec!["tcp://one:11010", "udp://two:11010"]
+        );
+    }
+
+    #[test]
+    fn an_enabled_easy_tier_network_needs_a_name_peer_and_valid_cidrs() {
+        let mut settings = EasyTierSettings {
+            enabled: true,
+            network_name: "office".into(),
+            peers: vec!["tcp://198.51.100.10:11010".into()],
+            ipv4: "10.144.0.10/24".into(),
+            ..EasyTierSettings::default()
+        };
+        assert_eq!(easy_tier_problem(&settings), None);
+
+        settings.network_name.clear();
+        assert_eq!(
+            easy_tier_problem(&settings),
+            Some("请填写 EasyTier 网络名称")
+        );
+        settings.network_name = "office".into();
+        settings.peers.clear();
+        assert_eq!(
+            easy_tier_problem(&settings),
+            Some("至少填写一个 EasyTier 对端")
+        );
+        settings.peers.push("tcp://198.51.100.10:11010".into());
+        settings.ipv4 = "10.144.0.10".into();
+        assert_eq!(
+            easy_tier_problem(&settings),
+            Some("EasyTier IPv4 必须是带前缀的地址，如 10.144.0.10/24")
+        );
+        settings.ipv4 = "10.144.0.10/24".into();
+        settings.routes = vec!["10.144.0.0/24".into(), "not-a-route".into()];
+        assert_eq!(
+            easy_tier_problem(&settings),
+            Some("EasyTier 路由必须是 CIDR，如 10.144.0.0/24")
+        );
+
+        settings.enabled = false;
+        assert_eq!(easy_tier_problem(&settings), None);
+    }
+
+    #[test]
+    fn the_easy_tier_fold_counts_what_it_hides() {
+        let settings = EasyTierSettings {
+            peers: vec!["tcp://one:11010".into(), "udp://two:11010".into()],
+            routes: vec!["10.144.0.0/24".into()],
+            ..EasyTierSettings::default()
+        };
+        assert_eq!(easy_tier_summary(&settings, ZH), "对端 2 · 网段 1");
+        assert_eq!(
+            easy_tier_summary(&settings, crate::i18n::Lang::English),
+            "Peers 2 · routes 1"
+        );
     }
 
     /// A phone's 接管方式 holds 允许局域网连接 and nothing else, so it must stop answering to
@@ -2953,20 +3101,23 @@ mod diagnostics_tests {
         let scope = SettingsSection::Scope;
         // A desktop answers to all of it, as it always has.
         for word in ["tun", "系统代理", "权限", "局域网"] {
-            assert!(scope.visible_on(word, false, true), "a desktop lost {word}");
+            assert!(
+                scope.visible_on(word, false, true, true),
+                "a desktop lost {word}"
+            );
         }
         // A phone keeps the row it still draws, and drops the words for the rows it does not.
-        assert!(scope.visible_on("局域网", true, false));
-        assert!(scope.visible_on("接管方式", true, false));
+        assert!(scope.visible_on("局域网", true, false, true));
+        assert!(scope.visible_on("接管方式", true, false, true));
         for word in ["tun", "系统代理", "权限"] {
             assert!(
-                !scope.visible_on(word, true, false),
+                !scope.visible_on(word, true, false, true),
                 "a phone offered {word}, which it has no control for"
             );
         }
         // And it keeps the card: 允许局域网连接 is the listener's bind address, which a phone
         // genuinely chooses.
-        assert!(scope.available(false));
+        assert!(scope.available(false, true));
     }
 
     /// A phone never runs the desktop's TUN pre-flight, whatever its profile says.

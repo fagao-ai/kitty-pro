@@ -17,6 +17,7 @@ const SECURE_DNS_SERVER: &str = "1.1.1.1";
 const SECURE_DNS_SERVER_NAME: &str = "cloudflare-dns.com";
 const PROXY_ENDPOINT_DNS_SERVER: &str = "1.12.12.12";
 const PROXY_ENDPOINT_DNS_SERVER_NAME: &str = "doh.pub";
+pub const EASY_TIER_OUTBOUND: &str = "easyTier";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleSetCachePaths {
@@ -92,6 +93,9 @@ pub fn build_singbox_config(request: &ConnectionRequest, options: &SingBoxOption
         .iter()
         .map(|node| node_to_outbound(node, &request.dns_overrides))
         .collect();
+    if request.easy_tier.is_active() {
+        outbounds.push(easy_tier_outbound(&request.easy_tier));
+    }
     let node_tags: Vec<&str> = request.nodes.iter().map(|node| node.tag.as_str()).collect();
     let selected = if request
         .nodes
@@ -136,8 +140,31 @@ pub fn build_singbox_config(request: &ConnectionRequest, options: &SingBoxOption
             "outbound": "direct",
         }));
     }
-    if request.mode == TunnelMode::Rule {
+    let easy_tier_active = request.easy_tier.is_active();
+    if easy_tier_active {
+        // Sniff before the overlay rule: a MagicDNS destination is a domain
+        // until the protocol header is read, and a domain rule cannot match
+        // before that. The CIDR and the zone are separate rules because
+        // sing-box combines fields in one rule with AND.
         rules.push(json!({ "action": "sniff" }));
+        let routes = request.easy_tier.route_cidrs();
+        if !routes.is_empty() {
+            rules.push(json!({
+                "ip_cidr": routes,
+                "action": "route",
+                "outbound": EASY_TIER_OUTBOUND,
+            }));
+        }
+        rules.push(json!({
+            "domain_suffix": ["et.net"],
+            "action": "route",
+            "outbound": EASY_TIER_OUTBOUND,
+        }));
+    }
+    if request.mode == TunnelMode::Rule {
+        if !easy_tier_active {
+            rules.push(json!({ "action": "sniff" }));
+        }
         rules.push(json!({ "ip_is_private": true, "action": "route", "outbound": "direct" }));
         rules.extend(
             request
@@ -670,16 +697,57 @@ fn node_to_outbound(node: &ProxyNode, dns_overrides: &[DnsOverride]) -> Value {
 // literal proxy endpoint must bypass the TUN from startup.
 fn proxy_endpoint_routes(request: &ConnectionRequest) -> Vec<String> {
     let mut seen = HashSet::new();
-    request
+    let node_endpoints = request
         .nodes
         .iter()
         .filter_map(|node| node.server.parse::<IpAddr>().ok())
+        .chain(
+            request
+                .easy_tier
+                .peers
+                .iter()
+                .filter_map(|peer| easy_tier_peer_ip(peer)),
+        )
         .filter(|address| seen.insert(*address))
         .map(|address| match address {
             IpAddr::V4(address) => format!("{address}/32"),
             IpAddr::V6(address) => format!("{address}/128"),
         })
-        .collect()
+        .collect();
+    node_endpoints
+}
+
+fn easy_tier_peer_ip(peer: &str) -> Option<IpAddr> {
+    Url::parse(peer.trim())
+        .ok()?
+        .host_str()?
+        .parse::<IpAddr>()
+        .ok()
+}
+
+fn easy_tier_outbound(settings: &crate::EasyTierSettings) -> Value {
+    let mut outbound = json!({
+        "type": "easytier",
+        "tag": EASY_TIER_OUTBOUND,
+        "network_name": settings.network_name.trim(),
+        "network_secret": settings.network_secret,
+        "hostname": settings.hostname.trim(),
+        "ipv4": settings.ipv4.trim(),
+        "peers": settings
+            .peers
+            .iter()
+            .map(|peer| peer.trim())
+            .filter(|peer| !peer.is_empty())
+            .collect::<Vec<_>>(),
+        "tld_dns_zone": "et.net",
+    });
+    if settings.hostname.trim().is_empty() {
+        outbound.as_object_mut().unwrap().remove("hostname");
+    }
+    if settings.ipv4.trim().is_empty() {
+        outbound.as_object_mut().unwrap().remove("ipv4");
+    }
+    outbound
 }
 
 fn transport_to_value(node: &ProxyNode) -> Value {
@@ -727,6 +795,7 @@ mod tests {
             dns_overrides: overrides,
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         }
     }
 
@@ -747,6 +816,7 @@ mod tests {
             dns_overrides: Vec::new(),
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         };
 
         let config = build_singbox_config(&request, &SingBoxOptions::default());
@@ -783,6 +853,7 @@ vless://22222222-2222-2222-2222-222222222222@other.example.com:443#Other",
             }],
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         };
 
         let config = build_singbox_config(&request, &SingBoxOptions::default());
@@ -956,6 +1027,7 @@ vless://22222222-2222-2222-2222-222222222222@other.example.com:443#Other",
             }],
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         };
 
         let config = build_singbox_config(&request, &SingBoxOptions::default());
@@ -980,6 +1052,7 @@ vless://11111111-1111-1111-1111-111111111111@vl.example.com:443?type=ws&security
             dns_overrides: Vec::new(),
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         };
 
         let config = build_singbox_config(
@@ -1068,6 +1141,7 @@ vless://11111111-1111-1111-1111-111111111111@vl.example.com:443?type=ws&security
                 dns_overrides: Vec::new(),
                 config_script: None,
                 group_selections: HashMap::new(),
+                easy_tier: Default::default(),
             };
             let config = build_singbox_config(&request, &SingBoxOptions::default());
 
@@ -1109,6 +1183,7 @@ vless://11111111-1111-1111-1111-111111111111@vl.example.com:443?type=ws&security
             dns_overrides: Vec::new(),
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         };
 
         let config = build_singbox_config(&request, &SingBoxOptions::default());
@@ -1142,6 +1217,7 @@ vless://11111111-1111-1111-1111-111111111111@vl.example.com:443?type=ws&security
             dns_overrides: Vec::new(),
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         };
 
         let config = build_singbox_config(&request, &SingBoxOptions::default());
@@ -1167,6 +1243,7 @@ vless://11111111-1111-1111-1111-111111111111@vl.example.com:443?type=ws&security
             dns_overrides: Vec::new(),
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         };
 
         let config = build_singbox_config(&request, &SingBoxOptions::default());
@@ -1209,6 +1286,7 @@ vless://11111111-1111-1111-1111-111111111111@vl.example.com:443?type=ws&security
             ],
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         };
 
         let config = build_singbox_config(&request, &SingBoxOptions::default());
@@ -1253,6 +1331,7 @@ vless://11111111-1111-1111-1111-111111111111@vl.example.com:443?type=ws&security
             }],
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         };
 
         let config = build_singbox_config(&request, &SingBoxOptions::default());
@@ -1291,6 +1370,7 @@ vless://11111111-1111-1111-1111-111111111111@vl.example.com:443?type=ws&security
             dns_overrides: Vec::new(),
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         };
 
         let options = SingBoxOptions {
@@ -1345,6 +1425,7 @@ vless://11111111-1111-1111-1111-111111111111@vl.example.com:443?type=ws&security
             dns_overrides: Vec::new(),
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         };
         let config = build_singbox_config(
             &request,
@@ -1409,6 +1490,7 @@ vless://11111111-1111-1111-1111-111111111111@vl.example.com:443?type=ws&security
             ],
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         };
 
         let config = build_singbox_config(&request, &SingBoxOptions::default());
@@ -1457,6 +1539,7 @@ vless://11111111-1111-1111-1111-111111111111@vl.example.com:443?type=ws&security
             ],
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         };
 
         let config = build_singbox_config(&request, &SingBoxOptions::default());
@@ -1537,6 +1620,7 @@ vless://11111111-1111-1111-1111-111111111111@vl.example.com:443?type=ws&security
             }],
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         };
 
         let config = build_singbox_config(&request, &SingBoxOptions::default());
@@ -1561,6 +1645,7 @@ socks5://alice:secret@127.0.0.1:1080#Socks",
             dns_overrides: Vec::new(),
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         };
 
         let config = build_singbox_config(&request, &SingBoxOptions::default());
@@ -1597,6 +1682,7 @@ http://192.0.2.10:8081#Duplicate",
             dns_overrides: Vec::new(),
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         };
 
         let config = build_singbox_config(&request, &SingBoxOptions::default());
@@ -1628,6 +1714,7 @@ http://192.0.2.10:8081#Duplicate",
             dns_overrides: Vec::new(),
             config_script: None,
             group_selections: HashMap::new(),
+            easy_tier: Default::default(),
         };
 
         let config = build_singbox_config(&request, &SingBoxOptions::default());
@@ -1666,5 +1753,80 @@ http://192.0.2.10:8081#Duplicate",
         assert_eq!(groups[0].selected, "direct");
         assert_eq!(groups[1].kind, ProxyGroupKind::UrlTest);
         assert_eq!(groups[1].selected, "node-a");
+    }
+
+    #[test]
+    fn easy_tier_overlay_routes_win_over_private_direct() {
+        let nodes = parse_subscription("socks5://127.0.0.1:1080#Local").nodes;
+        let request = ConnectionRequest {
+            selected_tag: nodes[0].tag.clone(),
+            nodes,
+            proxy_server_nameservers: Vec::new(),
+            mode: TunnelMode::Rule,
+            tun: true,
+            allow_lan: false,
+            custom_rules: Vec::new(),
+            dns_overrides: Vec::new(),
+            config_script: None,
+            group_selections: HashMap::new(),
+            easy_tier: crate::EasyTierSettings {
+                enabled: true,
+                network_name: "office".into(),
+                network_secret: "secret".into(),
+                hostname: "phone".into(),
+                ipv4: "10.144.0.10/24".into(),
+                peers: vec!["tcp://198.51.100.10:11010".into()],
+                routes: Vec::new(),
+            },
+        };
+
+        let config = build_singbox_config(&request, &SingBoxOptions::default());
+
+        let outbound = config["outbounds"]
+            .as_array()
+            .expect("outbounds")
+            .iter()
+            .find(|outbound| outbound["tag"] == EASY_TIER_OUTBOUND)
+            .expect("EasyTier outbound should be present");
+        assert_eq!(outbound["type"], "easytier");
+        assert_eq!(outbound["peers"], json!(["tcp://198.51.100.10:11010"]));
+
+        let rules = config["route"]["rules"].as_array().expect("route rules");
+        let sniff = rules
+            .iter()
+            .position(|rule| rule["action"] == "sniff")
+            .expect("sniff should precede domain matching");
+        let easy_tier = rules
+            .iter()
+            .position(|rule| rule["outbound"] == EASY_TIER_OUTBOUND && rule["ip_cidr"].is_array())
+            .expect("overlay route should exist");
+        let easy_tier_dns = rules
+            .iter()
+            .position(|rule| {
+                rule["outbound"] == EASY_TIER_OUTBOUND && rule["domain_suffix"].is_array()
+            })
+            .expect("MagicDNS route should exist");
+        let private_direct = rules
+            .iter()
+            .position(|rule| rule["ip_is_private"] == true)
+            .expect("private direct rule should exist");
+        assert_eq!(rules[easy_tier]["ip_cidr"], json!(["10.144.0.0/24"]));
+        assert_eq!(rules[easy_tier_dns]["domain_suffix"], json!(["et.net"]));
+        assert!(
+            sniff < easy_tier && easy_tier < easy_tier_dns && easy_tier_dns < private_direct,
+            "sniff, the overlay CIDR and MagicDNS must all precede private direct"
+        );
+        assert_eq!(
+            rules
+                .iter()
+                .filter(|rule| rule["action"] == "sniff")
+                .count(),
+            1,
+            "Rule mode must not sniff twice when EasyTier is on"
+        );
+        assert_eq!(
+            config["inbounds"][1]["route_exclude_address"],
+            json!(["127.0.0.1/32", "198.51.100.10/32"])
+        );
     }
 }

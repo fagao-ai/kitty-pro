@@ -8,7 +8,8 @@ use crate::{backend, i18n};
 use api::{ApiCoreStatus, CoreTraffic};
 use nsh_core::prelude::*;
 use proxy_core::{
-    AppProfile, ConnectionRequest, CustomRuleAction, CustomRuleMatch, ProxyNode, TunnelMode,
+    AppProfile, ConnectionRequest, CustomRuleAction, CustomRuleMatch, EasyTierSettings, ProxyNode,
+    TunnelMode,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -219,6 +220,7 @@ pub struct AppStore {
     dns_overrides: Signal<Vec<proxy_core::DnsOverride>>,
     config_script: Signal<String>,
     config_script_enabled: Signal<bool>,
+    easy_tier: Signal<EasyTierSettings>,
     subscriptions: Signal<Vec<proxy_core::Subscription>>,
     /// Which subscription's nodes the core is offering. Only one subscription's nodes
     /// reach the core at a time, which is what makes switching subscriptions change the
@@ -375,6 +377,7 @@ impl AppStore {
         let dns_overrides = signal(Vec::new());
         let config_script = signal(String::new());
         let config_script_enabled = signal(false);
+        let easy_tier = signal(EasyTierSettings::default());
         let group_selections = signal(HashMap::new());
         Self {
             screen: signal(Screen::Overview),
@@ -394,6 +397,7 @@ impl AppStore {
             dns_overrides,
             config_script,
             config_script_enabled,
+            easy_tier,
             subscriptions,
             active_subscription_id,
             traffic: signal(TrafficWindow::default()),
@@ -456,6 +460,7 @@ impl AppStore {
                 dns_overrides,
                 config_script,
                 config_script_enabled,
+                easy_tier,
                 group_selections,
             }),
             system_proxy: signal(SystemProxy::Loading),
@@ -625,6 +630,7 @@ impl AppStore {
         self.config_script.set(profile.config_script.clone());
         self.config_script_enabled
             .set(profile.config_script_enabled);
+        self.easy_tier.set(profile.easy_tier);
         self.group_selections.set(group_selections);
         // A stored choice outranks the system appearance. Pushing it to the engine is
         // the whole point: setting the signal alone would relabel the switch while the
@@ -666,6 +672,7 @@ impl AppStore {
             config_script_enabled: self.config_script_enabled.get_untracked(),
             config_script: self.config_script.get_untracked(),
             group_selections: self.group_selections.get_untracked(),
+            easy_tier: self.easy_tier.get_untracked(),
         })
     }
 
@@ -2000,6 +2007,7 @@ impl AppStore {
         profile.config_script_enabled = self.config_script_enabled.get_untracked();
         profile.config_script = self.config_script.get_untracked();
         profile.group_selections = self.group_selections.get_untracked();
+        profile.easy_tier = self.easy_tier.get_untracked();
         backend::save_profile(profile)
             .await
             .map_err(|error| error.to_string())
@@ -2029,6 +2037,22 @@ impl AppStore {
     /// Every remembered group choice, for deriving a group's current member.
     pub fn group_selections(&self) -> HashMap<String, String> {
         self.group_selections.get()
+    }
+
+    pub fn easy_tier(&self) -> EasyTierSettings {
+        self.easy_tier.get()
+    }
+
+    /// Replace the EasyTier settings. They reach the core only through a fresh
+    /// config, so the overview's reconnect banner carries the change while a
+    /// connection is already running.
+    pub fn set_easy_tier(self, settings: EasyTierSettings) {
+        if self.easy_tier.get_untracked() == settings {
+            return;
+        }
+        self.easy_tier.set(settings);
+        self.mark_config_dirty();
+        self.persist_profile();
     }
 
     /// The measured latencies, so a group can order its members by what answers.
@@ -2636,6 +2660,7 @@ impl AppStore {
             config_script_enabled: self.config_script_enabled.get_untracked(),
             config_script: self.config_script.get_untracked(),
             group_selections: self.group_selections.get_untracked(),
+            easy_tier: self.easy_tier.get_untracked(),
         }
     }
 
@@ -2946,6 +2971,7 @@ struct RequestParts {
     dns_overrides: Vec<proxy_core::DnsOverride>,
     config_script_enabled: bool,
     config_script: String,
+    easy_tier: EasyTierSettings,
     group_selections: HashMap<String, String>,
 }
 
@@ -2964,6 +2990,7 @@ fn build_request(parts: RequestParts) -> ConnectionRequest {
         dns_overrides,
         config_script_enabled,
         config_script,
+        easy_tier,
         group_selections,
     } = parts;
     let script_applied = config_script_enabled && !config_script.trim().is_empty();
@@ -2983,6 +3010,7 @@ fn build_request(parts: RequestParts) -> ConnectionRequest {
         dns_overrides,
         config_script: script_applied.then_some(config_script),
         group_selections,
+        easy_tier,
     }
 }
 
@@ -3013,6 +3041,7 @@ struct WatchInputs {
     dns_overrides: Signal<Vec<proxy_core::DnsOverride>>,
     config_script: Signal<String>,
     config_script_enabled: Signal<bool>,
+    easy_tier: Signal<EasyTierSettings>,
     group_selections: Signal<HashMap<String, String>>,
 }
 
@@ -3045,6 +3074,7 @@ fn watch_groups(inputs: WatchInputs) -> Resource<Vec<proxy_core::ProxyGroup>, St
                 dns_overrides: inputs.dns_overrides.get(),
                 config_script_enabled: inputs.config_script_enabled.get(),
                 config_script: inputs.config_script.get(),
+                easy_tier: inputs.easy_tier.get(),
                 group_selections: inputs.group_selections.get(),
             };
             (!parts.nodes.is_empty()).then_some(parts)

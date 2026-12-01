@@ -69,7 +69,7 @@ All six destinations are ported: Overview, Nodes, Subscriptions, Rules, Logs and
 | 订阅 | Import from a URL or pasted links, refresh one or all, switch the active one, edit a row's name and source in place, delete |
 | 规则 | Custom routing rules and per-domain DNS, on two tabs, with the process picker, plus the QuickJS override on Settings |
 | 日志 | The routed connections and the core's own lines, filtered by tally and search |
-| 设置 | Appearance and language, where traffic goes, how the machine hands it over, login item, cloud sync, app updates, the config script, the diagnostic report — the last of those cards' rows belong to a desktop, so the cards are withheld elsewhere (see [The same screens on a phone](#the-same-screens-on-a-phone)) |
+| 设置 | Appearance and language, where traffic goes, how the machine hands it over, EasyTier overlay membership, login item, cloud sync, app updates, the config script, the diagnostic report — the last of those cards' rows belong to a desktop, so the cards are withheld elsewhere (see [The same screens on a phone](#the-same-screens-on-a-phone)) |
 
 The overview carries the switch that points the operating system at the core. Connecting
 opens a listener on 7890; that switch is what makes anything use it, so it stays on 总览 beside
@@ -400,6 +400,18 @@ made: hiding the row alone would have left every phone that syncs from a desktop
 it could not see. The rules page's 进程分流需开启 TUN note follows the same reasoning — on a phone
 it would order the reader to enable a mode that is always on, through a switch that no longer
 exists.
+
+**EasyTier is an outbound, not a second VPN.** Android permits one active `VpnService`; when
+EasyTier starts its own it revokes Kitty's, which is the reported "EasyTier 一开，Kitty 就不工作".
+FlClash avoids the same collision by keeping one tunnel and carrying EasyTier inside its core. This
+crate follows that model: the Settings card writes an `easytier` outbound into the config, and the
+Go bridge runs the upstream EasyTier core through `easytier-go`/wazero. The bridge gives it a
+private state directory beside `profile.json` (not Android's unreliable `UserCacheDir`), sends its
+control sockets through sing-box's dialer, and disables EasyTier's own TUN with
+`no_tun = true`. Overlay CIDRs and sniffed `*.et.net` names route to the outbound before the
+private-IP direct rule, so `10.144.x.x` does not disappear into "local network". The overlay data
+plane is IPv4-only, and the settings — including the network secret — are deliberately device-local
+and absent from `SyncSnapshot`.
 
 **A card is withheld when the platform can fill none of it.** 启动与终端 drew its heading above a
 login-item switch that `Autostart::is_supported` had already (correctly) refused to draw, because a

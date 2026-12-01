@@ -6,8 +6,10 @@ statically linked sing-box Go archive exposed through the `singbox` Rust crate;
 the application does not discover, start, or require a `sing-box` executable at
 runtime.
 
-The desktop app is one process: interface, backend and core, with no server, no
-WebAssembly and no HTTP hop. The interface is `packages/nsh-app`.
+The desktop app is one process: interface, backend and core, with no server and
+no HTTP hop. The interface is `packages/nsh-app`. (The optional EasyTier
+integration runs its upstream core's WebAssembly module in-process through
+wazero; that is a library embedded in the binary, not a browser runtime.)
 
 A browser can drive the same core instead. A page cannot load a Go archive or
 raise a TUN interface, so that build is two halves: `packages/server` is a native
@@ -41,6 +43,33 @@ covers proxy-aware desktop applications. Android VpnService captures system
 traffic; desktop TUN additionally requires the platform's network privileges.
 Literal IP proxy endpoints are excluded from desktop TUN routes to prevent the
 upstream connection from looping back into the tunnel.
+
+### EasyTier overlay
+
+Settings has an **EasyTier 组网** card for joining an EasyTier network without
+starting a second VPN. This matters on Android, which permits only one active
+`VpnService`: if EasyTier raises its own tunnel, Android revokes Kitty Pro's
+tunnel and the proxy stops working. Kitty therefore keeps the only VPN and runs
+EasyTier inside the embedded core as a sing-box `easytier` outbound.
+
+- The outbound accepts an IPv4 overlay address or `dhcp = true`, the network
+  name and secret, a hostname, and one or more peers.
+- Only the configured overlay CIDRs are routed into EasyTier; everything else
+  still follows the normal proxy rules. An empty route list uses the network
+  prefix of the configured IPv4 address.
+- Literal peer IPs are excluded from the TUN routes, so the control connection
+  cannot loop back into Kitty's own tunnel. EasyTier's TCP and UDP control
+  sockets and its hostname DNS queries all use sing-box's dialer for the same
+  reason.
+- `*.et.net` MagicDNS destinations are matched after protocol sniffing and
+  resolve through the TUN DNS path. When TUN is off, use a literal overlay IP;
+  the overlay data plane is IPv4-only and has no IPv6 EasyTier route.
+- EasyTier settings, including the network secret and state directory, stay in
+  the local profile and are not included in cloud sync.
+
+The `easytier-go` dependency and the embedded EasyTier WebAssembly module are
+LGPL-3.0; the module adds roughly 6 MB to the binary. Release notices and the
+distribution's license inventory must carry that dependency before shipping.
 
 ### IPv6 behavior
 
@@ -185,7 +214,8 @@ polkit package and agent before using TUN.
 
 The Settings page can synchronize custom rules and subscriptions, including
 their last parsed nodes, through WebDAV or an S3-compatible object store. TUN,
-system proxy, LAN exposure, and appearance settings remain device-local.
+system proxy, LAN exposure, appearance settings, and EasyTier network settings
+remain device-local.
 
 - WebDAV accepts an HTTP/HTTPS base URL, optional Basic Auth credentials, and
   creates missing collections in the configured remote path.

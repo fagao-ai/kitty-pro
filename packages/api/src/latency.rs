@@ -61,6 +61,7 @@ pub(crate) async fn measure_native_latency(
         dns_overrides: Vec::new(),
         config_script: None,
         group_selections: Default::default(),
+        easy_tier: Default::default(),
     };
     let probe_options = SingBoxOptions {
         log_level: "error".to_string(),
@@ -117,6 +118,7 @@ pub(crate) async fn measure_native_latency(
         dns_overrides: Vec::new(),
         config_script: None,
         group_selections: Default::default(),
+        easy_tier: Default::default(),
     };
     let probe_options = SingBoxOptions {
         log_level: "error".to_string(),
@@ -175,6 +177,7 @@ pub(crate) async fn start_native_latency_session(
         dns_overrides: Vec::new(),
         config_script: None,
         group_selections: Default::default(),
+        easy_tier: Default::default(),
     };
     let probe_options = SingBoxOptions {
         log_level: "error".to_string(),

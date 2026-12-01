@@ -672,6 +672,7 @@ fn native_config_applies_javascript_transform() {
             .to_string(),
         ),
         group_selections: Default::default(),
+        easy_tier: Default::default(),
     };
 
     let config = build_native_config(&request, &SingBoxOptions::default())
@@ -679,6 +680,49 @@ fn native_config_applies_javascript_transform() {
 
     assert_eq!(config["log"]["level"], "香港节点");
     assert!(config.get("__kitty_context").is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn easy_tier_state_directory_lives_beside_the_profile() {
+    let nodes = proxy_core::parse_subscription("socks5://127.0.0.1:1080#Local").nodes;
+    let request = ConnectionRequest {
+        selected_tag: nodes[0].tag.clone(),
+        nodes,
+        proxy_server_nameservers: Vec::new(),
+        mode: TunnelMode::Rule,
+        tun: false,
+        allow_lan: false,
+        custom_rules: Vec::new(),
+        dns_overrides: Vec::new(),
+        config_script: None,
+        group_selections: Default::default(),
+        easy_tier: proxy_core::EasyTierSettings {
+            enabled: true,
+            network_name: "office".into(),
+            peers: vec!["tcp://198.51.100.10:11010".into()],
+            ipv4: "10.144.0.10/24".into(),
+            ..Default::default()
+        },
+    };
+
+    let config = build_native_config(&request, &SingBoxOptions::default())
+        .expect("EasyTier config should build");
+    let outbound = config["outbounds"]
+        .as_array()
+        .expect("outbounds")
+        .iter()
+        .find(|outbound| outbound["type"] == "easytier")
+        .expect("EasyTier outbound");
+    let expected = profile_path()
+        .expect("a profile path")
+        .parent()
+        .expect("a profile directory")
+        .join("easytier");
+    assert_eq!(
+        outbound["state_dir"],
+        serde_json::json!(expected.to_string_lossy())
+    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -755,6 +799,7 @@ fn native_config_rejects_script_injected_remote_rule_sets() {
             .to_string(),
         ),
         group_selections: Default::default(),
+        easy_tier: Default::default(),
     };
 
     let error = build_native_config(&request, &SingBoxOptions::default())
@@ -784,6 +829,7 @@ fn app_owned_cache_path_overrides_script_output() {
         dns_overrides: Vec::new(),
         config_script: None,
         group_selections: Default::default(),
+        easy_tier: Default::default(),
     };
     let options = SingBoxOptions {
         cache_file: Some("/app-data/cache/sing-box.db".to_string()),
@@ -829,6 +875,7 @@ fn app_owned_cache_is_enabled_without_tun() {
         dns_overrides: Vec::new(),
         config_script: None,
         group_selections: Default::default(),
+        easy_tier: Default::default(),
     };
     let options = SingBoxOptions {
         cache_file: Some("/app-data/cache/sing-box.db".to_string()),

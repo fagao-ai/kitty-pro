@@ -15,7 +15,7 @@ use crate::store::{AppStore, SyncAction};
 use crate::ui::{controls, theme, Icon};
 use nsh_base::{button, theme as base_theme};
 use nsh_core::prelude::*;
-use proxy_core::TunnelMode;
+use proxy_core::{EasyTierSettings, TunnelMode};
 use std::time::Duration;
 
 /// How long an armed destructive sync press stays armed. Shorter than the rule delete's window:
@@ -48,6 +48,9 @@ pub fn settings(store: AppStore) -> impl IntoElement {
             }))
             .child(when(move || shows(query, Section::Scope), {
                 move || scope_card(store)
+            }))
+            .child(when(move || shows(query, Section::EasyTier), {
+                move || easy_tier_card(store)
             }))
             .child(when(move || shows(query, Section::Session), {
                 move || session_card(store)
@@ -307,6 +310,136 @@ fn lan_note(enabled: bool) -> SharedString {
     } else {
         "只监听本机"
     })
+}
+
+/// EasyTier as the core's outbound, not as a second VPN.
+///
+/// Android permits one active `VpnService`; when EasyTier starts its own it
+/// revokes Kitty's tunnel. The fields below therefore configure a network
+/// inside the core instead of a second app to open. They are a draft until
+/// 保存, because a half-typed peer must not replace a working network.
+fn easy_tier_card(store: AppStore) -> impl IntoElement {
+    let saved = store.easy_tier();
+    let enabled = signal(saved.enabled);
+    let network_name = signal(saved.network_name.clone());
+    let network_secret = signal(saved.network_secret.clone());
+    let hostname = signal(saved.hostname.clone());
+    let ipv4 = signal(saved.ipv4.clone());
+    let peers = signal(saved.peers.join("\n"));
+    let routes = signal(saved.routes.join("\n"));
+    let advanced = signal(false);
+
+    let draft = move || EasyTierSettings {
+        enabled: enabled.get(),
+        network_name: network_name.get(),
+        network_secret: network_secret.get(),
+        hostname: hostname.get(),
+        ipv4: ipv4.get(),
+        peers: domain::easy_tier_lines(&peers.get()),
+        routes: domain::easy_tier_lines(&routes.get()),
+    };
+    let problem = move || domain::easy_tier_problem(&draft());
+    let dirty = move || draft() != store.easy_tier();
+
+    controls::card(
+        view()
+            .flex_col()
+            .gap_4()
+            .child(heading("EasyTier 组网"))
+            .child(controls::inline_note(
+                theme::Tint::Info,
+                Icon::Info,
+                "Android 只能有一个 VPN。EasyTier 由 Kitty 的内核承载，无需再单独开启 EasyTier 的 VPN。",
+            ))
+            .child(controls::switch_row(
+                "启用 EasyTier 组网",
+                move || {
+                    if enabled.get() {
+                        "已启用 · 保存后重新连接生效"
+                    } else {
+                        "关闭，不接入 EasyTier 网络"
+                    }
+                },
+                enabled,
+                signal(false),
+                move |next| enabled.set(next),
+            ))
+            .child(controls::text_field(
+                "网络名称",
+                network_name,
+                || "例如 office",
+            ))
+            .child(controls::text_field_state(
+                "网络密钥",
+                move || network_secret.get(),
+                move |next| network_secret.set(next),
+                || "可留空",
+                true,
+            ))
+            .child(controls::text_field(
+                "主机名",
+                hostname,
+                || "留空时使用系统主机名",
+            ))
+            .child(controls::text_field(
+                "IPv4 地址",
+                ipv4,
+                || "如 10.144.0.10/24；留空则自动获取",
+            ))
+            .child(controls::disclosure_row(
+                "对端与路由",
+                move || {
+                    SharedString::from(domain::easy_tier_summary(&draft(), i18n::lang()))
+                },
+                move || advanced.get(),
+                || false,
+                move || advanced.update(|open| *open = !*open),
+            ))
+            .child(when(advanced, move || {
+                view()
+                    .flex_col()
+                    .gap_3()
+                    .child(controls::text_editor(
+                        "对端",
+                        peers,
+                        "每行一个，如 tcp://198.51.100.10:11010",
+                        4.0,
+                    ))
+                    .child(controls::text_editor(
+                        "覆盖网段",
+                        routes,
+                        "每行一个 CIDR；留空则使用 IPv4 所在网段",
+                        3.0,
+                    ))
+            }))
+            .child(when(
+                move || problem().is_some(),
+                move || {
+                    controls::inline_note(
+                        theme::Tint::Warning,
+                        Icon::CircleAlert,
+                        move || SharedString::from(problem().unwrap_or_default()),
+                    )
+                },
+            ))
+            .child(
+                text(move || {
+                    i18n::tr("保存后重新连接生效；此配置仅保存在本机，不参与云同步。")
+                })
+                    .text_xs()
+                    .text_color(theme::text_faint()),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .child(controls::primary_button_state(
+                        "保存",
+                        move || !dirty() || problem().is_some(),
+                        move || store.set_easy_tier(draft()),
+                    )),
+            ),
+    )
 }
 
 /// Where traffic goes. Rule is the everyday mode, so the other two read as deliberate

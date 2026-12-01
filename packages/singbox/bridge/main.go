@@ -30,8 +30,6 @@ import (
 	CBox "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/clashapi"
 	"github.com/sagernet/sing-box/experimental/clashapi/trafficontrol"
-	"github.com/sagernet/sing-box/experimental/libbox"
-	"github.com/sagernet/sing-box/include"
 	boxlog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json"
@@ -397,7 +395,21 @@ func redactConfigError(s string) string {
 }
 
 func checkConfig(configContent string) error {
-	return libbox.CheckConfig(configContent)
+	ctx := contextWithEasyTier(context.Background())
+	options, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(configContent))
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	instance, err := box.New(box.Options{
+		Context: ctx,
+		Options: options,
+	})
+	if err == nil {
+		instance.Close()
+	}
+	return err
 }
 
 var state = struct {
@@ -421,7 +433,7 @@ func setLastError(err error) {
 }
 
 func start(configContent string) (*instance, error) {
-	ctx := include.Context(context.Background())
+	ctx := contextWithEasyTier(context.Background())
 	options, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(configContent))
 	if err != nil {
 		return nil, err
@@ -537,7 +549,7 @@ func recoveredError(operation string, recovered any) error {
 }
 
 func trafficEndpoint(configContent string) (string, string, error) {
-	ctx := include.Context(context.Background())
+	ctx := contextWithEasyTier(context.Background())
 	options, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(configContent))
 	if err != nil {
 		return "", "", err

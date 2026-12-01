@@ -357,10 +357,41 @@ pub(crate) fn build_native_config(
     apply_remote_rule_set_download_detour(&mut config);
     apply_owned_cache_config(&mut config, request, options);
     proxy_core::apply_proxy_group_selections(&mut config, &request.group_selections);
+    apply_owned_easy_tier_state_dir(&mut config)?;
     #[cfg(target_os = "macos")]
     macos_route::pin_non_default_outbound_sources(&mut config)
         .map_err(|error| ApiError::new(format!("TUN 路由预检失败: {error}")))?;
     Ok(config)
+}
+
+/// Give the native EasyTier outbound a directory this app may actually write
+/// on every platform. Android's `UserCacheDir` is not a reliable place for
+/// application state; the profile directory already is, and it is where the
+/// rest of Kitty's private files live.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn apply_owned_easy_tier_state_dir(
+    config: &mut serde_json::Value,
+) -> Result<(), ApiError> {
+    let outbounds = config
+        .get_mut("outbounds")
+        .and_then(serde_json::Value::as_array_mut);
+    let Some(outbound) = outbounds.and_then(|outbounds| {
+        outbounds
+            .iter_mut()
+            .find(|outbound| outbound["type"] == "easytier")
+    }) else {
+        return Ok(());
+    };
+    let profile = profile_path()?;
+    let directory = profile
+        .parent()
+        .ok_or_else(|| ApiError::new("无法确定 EasyTier 状态目录"))?
+        .join("easytier");
+    let directory = directory
+        .to_str()
+        .ok_or_else(|| ApiError::new("EasyTier 状态目录不是有效的 UTF-8 路径"))?;
+    outbound["state_dir"] = serde_json::json!(directory);
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]

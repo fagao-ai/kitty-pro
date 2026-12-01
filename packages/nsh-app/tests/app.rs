@@ -2959,6 +2959,44 @@ fn the_settings_search_keeps_only_the_cards_that_answer() {
     );
 }
 
+/// EasyTier is configured here rather than in a second app: the saved settings
+/// are what turns the native outbound on, and they are device-local.
+#[test]
+fn easy_tier_settings_are_saved_without_a_second_vpn() {
+    let (mut app, _profile) = desktop_test("easy_tier_settings_are_saved_without_a_second_vpn");
+    app.wait_for("Kitty Pro").unwrap();
+    app.press("设置").unwrap();
+    app.type_text("搜索设置", "mesh").unwrap();
+    app.wait_for("EasyTier 组网").unwrap();
+
+    app.type_text("label:网络名称", "office").unwrap();
+    app.type_text("label:网络密钥", "hunter2").unwrap();
+    app.type_text("label:主机名", "phone").unwrap();
+    app.type_text("label:IPv4 地址", "10.144.0.10/24").unwrap();
+    app.press("role:switch[启用 EasyTier 组网]").unwrap();
+    app.press("对端与路由").unwrap();
+    app.wait_for("对端").unwrap();
+    app.type_text("label:对端", "tcp://198.51.100.10:11010")
+        .unwrap();
+    app.press("保存").unwrap();
+
+    wait_until_profile(
+        |saved| {
+            let Ok(profile) = serde_json::from_str::<serde_json::Value>(saved) else {
+                return false;
+            };
+            let settings = &profile["easy_tier"];
+            settings["enabled"] == true
+                && settings["network_name"] == "office"
+                && settings["network_secret"] == "hunter2"
+                && settings["hostname"] == "phone"
+                && settings["ipv4"] == "10.144.0.10/24"
+                && settings["peers"] == serde_json::json!(["tcp://198.51.100.10:11010"])
+        },
+        &mut app,
+    );
+}
+
 /// A search that finds nothing empties the page, which the app has to say out loud and undo in
 /// one press: a blank settings page reads as a crash.
 #[test]

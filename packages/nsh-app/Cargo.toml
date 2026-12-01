@@ -14,6 +14,7 @@ api = { path = "../api" }
 proxy-core = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ipnet = "2"
 
 # The windowing backends are opt-in: `nsh-platform-linux` needs GTK 4.14 development
 # packages, which the CI runners do not carry. The library, its headless tests and

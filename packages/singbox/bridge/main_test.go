@@ -68,6 +68,53 @@ func TestCheckConfigRejectsInvalidConfig(t *testing.T) {
 	}
 }
 
+func TestCheckConfigAcceptsEasyTierOutbound(t *testing.T) {
+	config := `{
+		"log":{"level":"error"},
+		"inbounds":[],
+		"outbounds":[{
+			"type":"easytier",
+			"tag":"easyTier",
+			"network_name":"office",
+			"network_secret":"secret",
+			"ipv4":"10.144.0.10/24",
+			"peers":["tcp://198.51.100.10:11010"]
+		}],
+		"route":{"auto_detect_interface":false,"final":"easyTier"}
+	}`
+	if err := checkConfig(config); err != nil {
+		t.Fatalf("check EasyTier config: %v", err)
+	}
+}
+
+func TestEasyTierTOMLKeepsOnlyExplicitPeersAndNoListener(t *testing.T) {
+	outbound := &easyTierOutbound{
+		opts: easyTierOutboundOptions{
+			NetworkName:   "office",
+			NetworkSecret: "quote\"secret",
+			IPv4:          "10.144.0.10/24",
+			Peers:         []string{"tcp://198.51.100.10:11010"},
+		},
+	}
+	rendered := outbound.renderTOML()
+	for _, expected := range []string{
+		`ipv4 = "10.144.0.10/24"`,
+		`listeners = []`,
+		`no_tun = true`,
+		`bind_device = false`,
+		`network_name = "office"`,
+		`network_secret = "quote\"secret"`,
+		`uri = "tcp://198.51.100.10:11010"`,
+	} {
+		if !strings.Contains(rendered, expected) {
+			t.Fatalf("rendered TOML is missing %q:\n%s", expected, rendered)
+		}
+	}
+	if strings.Contains(rendered, "dhcp = true") {
+		t.Fatalf("explicit IPv4 should not also enable DHCP:\n%s", rendered)
+	}
+}
+
 func TestRedactConfigErrorMasksPasswordUUIDToken(t *testing.T) {
 	// Q2：含 password / uuid / token 的配置片段被回显时，敏感值必须被脱敏，
 	// 字段名与无害结构保留。
