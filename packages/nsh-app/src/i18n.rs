@@ -287,10 +287,8 @@ const ENGLISH: &[(&str, &str)] = &[
     ("添加", "Add"),
     ("刷新", "Refresh"),
     ("复制诊断信息", "Copy diagnostics"),
-    (
-        "诊断信息已复制到剪贴板",
-        "Diagnostics copied to the clipboard",
-    ),
+    ("诊断信息已复制到剪贴板", "Diagnostics copied to the clipboard"),
+    ("复制到剪贴板失败", "Could not copy to the clipboard"),
     ("内核状态", "Core status"),
     ("版本", "Version"),
     // Feedback every screen can produce.

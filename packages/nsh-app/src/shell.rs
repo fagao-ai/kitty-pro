@@ -5,9 +5,7 @@ use crate::i18n;
 use crate::pages;
 use crate::store::{store, AppStore, Screen};
 use crate::ui::{controls, theme, Icon};
-use nsh_base::theme as base_theme;
-use nsh_core::desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes};
-use nsh_core::element::desktop::main_window;
+use nsh_base::{theme as base_theme, title_bar};
 use nsh_core::prelude::*;
 
 /// How tall the window's top band is once the system's title bar is gone.
@@ -26,11 +24,7 @@ pub const TITLE_BAR_HEIGHT: f32 = 44.0;
 
 /// The rail's empty top band: where the traffic lights live, and the window's drag handle.
 fn title_bar_band() -> impl IntoElement {
-    view()
-        .h(px(TITLE_BAR_HEIGHT))
-        .w_full()
-        .flex_shrink_0()
-        .window_drag(true)
+    title_bar().h(px(TITLE_BAR_HEIGHT)).w_full().flex_shrink_0()
 }
 
 /// The root's whole surface: theme, background, and the chrome for the idiom.
@@ -40,22 +34,6 @@ pub fn root() -> impl IntoElement {
     // Nothing else asks the core what it is running, and without this the shell sits in
     // "正在检测" for ever with an empty node list.
     effect(move || {
-        // The window has no native title bar. Asked for in the boot effect rather than in the
-        // body so it is sent once: the root re-renders on navigation, and a command per render
-        // would be a command per press for a thing that never changes.
-        if is_desktop() {
-            // 0.5.0 replaced the `set_title_bar` command with a window attribute, so the
-            // hidden bar is now one field of a partial `WindowAttributes`: every other
-            // attribute keeps its value.
-            // Both types are `#[non_exhaustive]`, which forbids a struct literal from
-            // another crate, so they are filled field by field from their defaults.
-            let mut bar = TitleBarOptions::default();
-            bar.style = TitleBarStyle::Hidden;
-            bar.height = Some(px(TITLE_BAR_HEIGHT));
-            let mut attributes = WindowAttributes::default();
-            attributes.title_bar = Some(bar);
-            main_window().set(attributes);
-        }
         store.load_profile();
         store.refresh_status();
         // The OS proxy is the thing that makes a running core carry traffic, and the app
@@ -313,71 +291,55 @@ pub fn connect_label(store: AppStore) -> String {
 /// the header overlapped the status bar and the first card began a status bar's height below
 /// where it should.
 ///
-/// Windows draws the caption buttons (minimize, maximize, close) over the window's
-/// top-right corner, a strip 32pt tall that ends exactly where the header's own top
-/// padding puts its toggle and connection chip — so those two begin a sliver under
-/// the close button. The clearance drops just that right-hand row below the strip:
-/// the title keeps its position, and with it its alignment with the rail. macOS
-/// hangs its traffic lights top-left over the rail, where nothing else sits, so it
-/// needs none of this. NSH's safe area does not report the strip, so the clearance
-/// is a constant.
-const CAPTION_CLEARANCE_PX: f32 = if cfg!(target_os = "windows") {
-    12.0
-} else {
-    0.0
-};
-
 fn page_header(store: AppStore) -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .px_5()
-        .py_4()
-        .pt_safe_area_plus(px(16.0))
-        .window_drag(is_desktop)
+    title_bar()
         .border_b_1()
         .border_color(move || base_theme().border)
         .child(
             view()
-                .flex_col()
-                .gap_0p5()
+                .flex_1()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_5()
+                .py_4()
+                .pt_safe_area_plus(px(16.0))
                 .child(
-                    // The screen's own name is a key; the builder that draws the rail translates
-                    // the same key, so the header and the row that selected it cannot disagree.
-                    text(move || i18n::tr(store.screen.get().label()))
-                        .text_size(px(18.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .font_family(theme::font_display())
-                        .text_color(move || base_theme().foreground),
+                    view()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            // The screen's own name is a key; the builder that draws the rail
+                            // translates the same key, so the header and the row that selected
+                            // it cannot disagree.
+                            text(move || i18n::tr(store.screen.get().label()))
+                                .text_size(px(18.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_family(theme::font_display())
+                                .text_color(move || base_theme().foreground),
+                        )
+                        .child(
+                            text(move || subtitle(store))
+                                .text_xs()
+                                .text_color(theme::text_faint()),
+                        ),
                 )
-                .child(
-                    text(move || subtitle(store))
-                        .text_xs()
-                        .text_color(theme::text_faint()),
-                ),
+                .child(header_controls(store)),
         )
-        .child(header_controls(store))
 }
 
 /// The header's right side: the appearance toggle and the connection chip.
 ///
-/// Top-aligned and dropped by [`CAPTION_CLEARANCE_PX`] on Windows, so the pair lands
-/// below the caption strip; other platforms keep the vertically centred position
-/// beside the title.
+/// `title_bar()` already keeps a desktop's window controls clear, so this row needs no
+/// per-platform caption inset of its own.
 fn header_controls(store: AppStore) -> impl IntoElement {
-    let controls = view()
+    view()
         .flex_row()
         .items_center()
         .gap_2()
         .child(theme_toggle(store))
-        .child(controls::connection_chip(store));
-    if CAPTION_CLEARANCE_PX > 0.0 {
-        controls.self_start().mt(px(CAPTION_CLEARANCE_PX))
-    } else {
-        controls
-    }
+        .child(controls::connection_chip(store))
 }
 
 /// The appearance toggle in the header, where the original keeps it: one press, and its

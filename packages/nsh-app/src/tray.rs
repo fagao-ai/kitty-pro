@@ -21,7 +21,7 @@
 use crate::i18n::{self, Lang};
 use crate::store::{self, AppStore, CoreBusy};
 use nsh_core::desktop::{MenuRole, WindowAttributes};
-use nsh_core::element::desktop::{main_window, set_tray, tray, MenuItem};
+use nsh_core::element::desktop::{set_tray, tray, MenuItem, WindowRef};
 use nsh_core::prelude::*;
 
 /// The tray icon, from the crate's `assets/` directory beside the window
@@ -297,11 +297,11 @@ fn build_menu_specs(lang: Lang, state: &TrayState) -> Vec<TrayMenuEntry> {
 
 /// Run what a chosen row asks for. Every store action gates itself, so a row
 /// that slipped past a stale disabled state still cannot do harm.
-fn perform(action: TrayAction, store: AppStore) {
+fn perform(action: TrayAction, store: AppStore, window: WindowRef) {
     match action {
         TrayAction::Show => {
-            main_window().show();
-            main_window().focus();
+            window.show();
+            window.focus();
         }
         // The platform ends the app for a Quit role, and the engine runs the
         // quit hook (`process::register_exit_cleanup`) on the way out.
@@ -317,7 +317,7 @@ fn perform(action: TrayAction, store: AppStore) {
 }
 
 /// One spec, as an NSH menu item with its handler attached.
-fn menu_item(spec: TrayItemSpec, store: AppStore) -> MenuItem {
+fn menu_item(spec: TrayItemSpec, store: AppStore, window: WindowRef) -> MenuItem {
     let mut item = match spec.action {
         // A role item carries the platform's quit behaviour; the label is
         // ours so the menu reads in the app's language, like every row.
@@ -331,14 +331,14 @@ fn menu_item(spec: TrayItemSpec, store: AppStore) -> MenuItem {
         item = item.disabled(true);
     }
     if let Some(action) = spec.action {
-        item = item.on_select(move || perform(action.clone(), store));
+        item = item.on_select(move || perform(action.clone(), store, window.clone()));
     }
     item
 }
 
-fn menu_entry(entry: TrayMenuEntry, store: AppStore) -> MenuItem {
+fn menu_entry(entry: TrayMenuEntry, store: AppStore, window: WindowRef) -> MenuItem {
     match entry {
-        TrayMenuEntry::Item(spec) => menu_item(spec, store),
+        TrayMenuEntry::Item(spec) => menu_item(spec, store, window),
         TrayMenuEntry::Submenu {
             label,
             disabled,
@@ -347,7 +347,7 @@ fn menu_entry(entry: TrayMenuEntry, store: AppStore) -> MenuItem {
             label,
             items
                 .into_iter()
-                .map(|spec| menu_item(spec, store))
+                .map(|spec| menu_item(spec, store, window.clone()))
                 .collect::<Vec<_>>(),
         )
         .disabled(disabled),
@@ -358,19 +358,21 @@ fn menu_entry(entry: TrayMenuEntry, store: AppStore) -> MenuItem {
 /// Wire the tray to the store. Called once from the root component; from
 /// there the effect rebuilds icon, tooltip and menu whenever anything it
 /// reads changes, for as long as the app lives.
-pub(crate) fn mount() {
+pub(crate) fn mount(window: WindowRef) {
     // Closing the window hides it rather than ending the app: the tray is
-    // the exit now. Sent once, like the hidden title bar in `shell::root`,
+    // the exit now. Sent once, like the hidden title bar in the app root,
     // since the attribute never changes; `hide` does not fire the quit hook,
     // and the real quits (the menu's Quit role, the system) still run
     // `register_exit_cleanup` on their way out.
+    let close_window = window.clone();
     effect(move || {
         if is_desktop() {
             let mut attributes = WindowAttributes::default();
             attributes.close_on_press = Some(false);
-            main_window().set(attributes);
-            main_window().on_close_press(move |_reason| {
-                main_window().hide();
+            close_window.set(attributes);
+            let hidden = close_window.clone();
+            close_window.on_close_press(move |_reason| {
+                hidden.hide();
             });
         }
     });
@@ -414,16 +416,17 @@ pub(crate) fn mount() {
         );
         let items = build_menu_specs(lang, &state)
             .into_iter()
-            .map(|entry| menu_entry(entry, store))
+            .map(|entry| menu_entry(entry, store, window.clone()))
             .collect::<Vec<_>>();
+        let click_window = window.clone();
         set_tray(
             tray()
                 .icon(tray_icon!())
                 .tooltip(tooltip)
                 .menu(items)
                 .on_click(move |_| {
-                    main_window().show();
-                    main_window().focus();
+                    click_window.show();
+                    click_window.focus();
                 }),
         );
     });

@@ -243,7 +243,10 @@ Four things about the design are load-bearing:
 ### A window with no title bar
 
 The user asked for a borderless window: the native bar across the top was, in their words, 很丑.
-`set_title_bar(TitleBarStyle::Hidden, Some(px(44.0)))` is called once from the root's boot effect.
+The app root declares its `main` window with `title_bar` set to `TitleBarStyle::Hidden` and a
+44pt bar, which 0.7 requires of a Rust root before it draws anything on a desktop. nsh.json's
+`window` carries the same title and bar so the first frame a packaged runner opens is already
+hidden; the root's declaration is what makes `cargo run` and the headless engine agree.
 
 It is a hidden title bar rather than a frameless window, on purpose: the traffic lights stay, and
 a window whose close button is gone can only be left from the Dock or `Cmd+Q`. What hiding it
@@ -254,13 +257,15 @@ two things follow:
   there. `the_rail_leaves_room_for_the_window_buttons` measures the rail's highest text and fails
   if it climbs into that band — verified by deleting the band, which put 品牌 at 2pt, under the
   close button. 44 is the tallest height AppKit still treats as compact chrome.
-- The rail's band and the page header both set `windowDrag`, since with no title bar they are the
-  only thing to grab. A drag region does not eat presses: NSH's own hit-testing returns "not a
-  drag" at the nearest view that has a press handler, so 深色模式 and the connection chip in that
-  header still take the click.
+- The rail's band and the page header are both `nsh_base::title_bar()`, so both move the window
+  and both keep their content clear of the system's controls where they actually overlap them.
+  The header used to carry a Windows-only 12pt caption clearance and per-platform padding; the
+  control measures the overlap itself now, including full screen and a second window. A drag
+  region still does not eat presses: NSH's hit-testing returns "not a drag" at the nearest view
+  with a press handler, so 深色模式 and the connection chip keep the click.
 
-The desktop commands are not recorded by the headless engine, so a test cannot assert that the
-bar is hidden — only what getting the geometry wrong would cost.
+The desktop title-bar geometry is not recorded by the headless engine, so a test cannot assert
+the insets the platform reports — only what getting the geometry wrong would cost.
 
 ### One floating action per page
 

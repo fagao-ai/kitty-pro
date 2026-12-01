@@ -29,6 +29,7 @@ pub use shell::TITLE_BAR_HEIGHT;
 
 use nsh_base::tokens_of;
 use nsh_core::{
+    desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes},
     element::{Registry, Root, Tokens},
     platform::Appearance,
     prelude::*,
@@ -93,9 +94,24 @@ pub fn App() -> impl IntoElement {
     // runner mounts, `nsh package`'s generated one included, and the quit hook belongs to
     // the owner that registers it. See [`process::register_exit_cleanup`].
     process::register_exit_cleanup();
-    // The tray, and with it the close-to-hide behaviour: the window's ✕
-    // hides the app and the core keeps running, and the tray's quit is the
-    // exit. Mounted here so its effects live under the root's owner.
-    tray::mount();
-    shell::root()
+    // 0.7 gives each window its own tree, and a Rust root shows nothing until it
+    // declares one. The hidden title bar is an attribute of that window rather than
+    // a command sent from a boot effect, so it exists before the first frame.
+    let mut bar = TitleBarOptions::default();
+    bar.style = TitleBarStyle::Hidden;
+    bar.height = Some(px(shell::TITLE_BAR_HEIGHT));
+    let mut attributes = WindowAttributes::default();
+    attributes.title_bar = Some(bar);
+    nsh_core::element::desktop::window()
+        .id("main")
+        .title("Kitty Pro")
+        .attributes(attributes)
+        .content(|| {
+            // The tray, and with it the close-to-hide behaviour: the window's ✕
+            // hides the app and the core keeps running, and the tray's quit is the
+            // exit. Mounted in the window's own tree so it addresses the window the
+            // user actually sees.
+            tray::mount(nsh_core::element::desktop::current_window());
+            shell::root()
+        })
 }

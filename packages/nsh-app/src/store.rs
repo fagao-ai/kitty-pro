@@ -2271,14 +2271,19 @@ impl AppStore {
     ///
     /// NSH's clipboard, not a subprocess: the report is pasted into a bug tracker or a chat
     /// window, which is exactly what the system clipboard is for, and the app is a native
-    /// process so there is nothing between the two. There is no busy flag for this one, unlike
-    /// `copy_proxy_environment`: the engine's write is synchronous and gives no answer back, so
-    /// reserving a spinner for a result that can never arrive would park the button for one
-    /// frame and report nothing the user could act on.
+    /// process so there is nothing between the two. Since NSH 0.7 the write answers with what
+    /// the platform did — written, refused, or handed to a system that does not report back —
+    /// so the notice only claims success when the clipboard did not refuse it.
     pub fn copy_diagnostic_report(self) {
         let text = crate::domain::diagnostic_report(&self.diagnostic_facts());
-        set_clipboard(text);
-        self.feedback.success("诊断信息已复制到剪贴板");
+        self.work(async move {
+            match set_clipboard(text).await {
+                ClipboardWrite::Written | ClipboardWrite::Requested => {
+                    self.feedback.success("诊断信息已复制到剪贴板")
+                }
+                ClipboardWrite::Failed => self.feedback.error("复制到剪贴板失败"),
+            }
+        });
     }
 
     /// Read the machine's running processes for the rule editor's picker.
