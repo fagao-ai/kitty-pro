@@ -175,6 +175,20 @@ The ABIs are in the file name because that is all the in-app update check has to
 go on: it reads the CPU groups out of the asset name and declines one whose
 groups do not include the device's.
 
+To install a test build beside the release app instead of replacing it:
+
+```sh
+scripts/build-android.sh --coexist
+# → dist/android/Kitty-Pro-test-arm64-v8a-armeabi-v7a-<version>.apk
+```
+
+It packages the same code as `com.kitty.pro.test` with the label
+`Kitty Pro 测试`. Android identifies an app by package name, so a debug-signed
+test APK no longer collides with the release-signed `com.kitty.pro`
+(`INSTALL_FAILED_UPDATE_INCOMPATIBLE`). The Kotlin classes and JNI symbols stay
+in `com.kitty.pro`; only the manifest package, the NSH app id and the label
+change, and the two packages keep separate data directories.
+
 The phone runs the whole proxy on the device, in one process, the same as the
 desktop: no server, no `/api/*`, no `backend.rs` HTTP. It reaches the core
 through Android's `VpnService` rather than through a TUN device or the system
@@ -185,8 +199,9 @@ has no way to honour.
 The script wraps `nsh package --target android` rather than replacing it: NSH
 builds this crate into `libnsh.so` and assembles a signed APK with `aapt2` and
 `apksigner`, no Gradle. What it adds is the `VpnService` NSH's manifest template
-cannot declare, and the Go core — `libkitty_singbox.so`, which `libnsh.so` needs
-and which `nsh package` does not copy, so its own APK fails at startup. See
+cannot declare, the Go core (`libkitty_singbox.so`, which `libnsh.so` needs and
+which `nsh package` does not copy), and NSH's asset tree and generated
+`app.json`, which `aapt2`'s output does not carry. See
 `packages/nsh-app/README.md` for what was verified on an emulator and what was
 not.
 

@@ -362,7 +362,7 @@ arm. A page-driven connect has never been clicked.
 `scripts/build-android.sh` builds the APK. It is a shell script rather than a Gradle project
 because NSH already assembles APKs — `nsh package --target android` compiles this crate into
 `libnsh.so` and signs a package with `aapt2`, `zipalign` and `apksigner`, no Gradle in sight —
-and all that was missing was the two things that script cannot know about:
+and all that was missing was the three things that script cannot know about:
 
 - **Our `VpnService`.** NSH's manifest template has one activity and no service, and its runtime
   is a prebuilt AAR whose manifest is pinned to `com.longbridge.nsh`, so there is no supported way
@@ -374,6 +374,21 @@ and all that was missing was the two things that script cannot know about:
   installing one: `java.lang.UnsatisfiedLinkError: dlopen failed: library "libkitty_singbox.so"
   not found: needed by …/libnsh.so`, thrown out of `Native.<clinit>` the first time a view is
   built. That is why the script builds `-p singbox` per ABI and stores both libraries.
+- **NSH's assets and `app.json`.** The final APK starts from `aapt2 link`'s output, which knows
+  nothing about the theme's fonts or icons, and NSH 0.7 reads the window block out of
+  `assets/nsh/app.json` before the Rust root runs. The script copies NSH's whole `assets/` tree
+  and keeps the generated `app.json`, replacing only its id. Dropping either leaves an APK that
+  installs and aborts in `Native_create`.
+
+A build can also install *beside* the release app: `scripts/build-android.sh --coexist` publishes
+it as `com.kitty.pro.test` with the label `Kitty Pro 测试`. The original APK failed with
+`INSTALL_FAILED_UPDATE_INCOMPATIBLE` on a phone that had the official app, because it reused
+`com.kitty.pro` with the debug key. A different package name is a different Android app, so the
+signature no longer has to match. The Kotlin package and every `Java_com_kitty_pro_*` symbol stay
+put: `aapt2 --rename-manifest-package` changes only the manifest package, and `nsh package --id`
+gives the generated runtime the same id. The two packages get separate data directories, so the
+test profile cannot overwrite the release one. `--package-id` and `--label` do the same for another
+identity.
 
 The app is the *same* Rust. `api`, `proxy-core` and `singbox` already carried 74
 `target_os = "android"` branches from the Dioxus mobile shell, and they compile unchanged;
@@ -425,13 +440,12 @@ on a phone, where none of those three has a control any more.
 
 Three things about the Java half are worth knowing before touching it:
 
-- **The core's callbacks go through the application, not the activity.**
-  `packages/singbox/src/android.rs` reaches Java through `ndk_context`, which `ndk-glue` normally
-  fills in before `main` — and nothing runs `ndk-glue` here, because this is a `cdylib` an ordinary
-  activity loads. `KittyApplication.attachBaseContext` calls `KittyVpnBridge.attach`, which hands
-  the application context to Rust once. It has to be the application: `ndk-context` holds one
-  object for the life of the process and cannot be re-pointed, while the activity changes on every
-  rotation.
+- **`ndk-context` belongs to NSH 0.7, not to the app.** Its Android host sets the application
+  context when the first `NshView` is created, and `ndk-context` permits exactly one
+  initialization per process. `KittyApplication` still calls `KittyVpnBridge.attach`, but that
+  entry point no longer initializes the context: doing so from `Application.onCreate` made NSH's
+  later call abort before the first frame. The context is the application, not the activity,
+  because the activity changes under rotation while `ndk-context` cannot be re-pointed.
 - **The VPN consent dialog has an activity of its own.** It is a result an activity must receive,
   and the activity on screen is `com.longbridge.nsh.AppActivity`, which is `final` and does not
   forward `onActivityResult`. A prebuilt runtime cannot be subclassed, so

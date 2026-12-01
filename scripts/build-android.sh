@@ -37,6 +37,15 @@
 # $HOME/.local/kotlinc). jq reads nsh.json and `cargo metadata`.
 #
 # Usage: scripts/build-android.sh [-o OUT] [--skip-nsh] [--abi arm64-v8a]
+#            [--coexist | --package-id ID] [--label NAME]
+#
+# A build with `--coexist` (or a different `--package-id`) installs beside the
+# release app instead of replacing it: Android identifies an app by package
+# name, so the same code under `com.kitty.pro.test` is a second app with its
+# own data directory, and its debug signature no longer conflicts with the
+# release key on `com.kitty.pro`. The Kotlin classes stay in `com.kitty.pro`,
+# which keeps every JNI symbol and every manifest class name valid; only the
+# manifest's package attribute, the NSH app id and the launcher label change.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -48,16 +57,40 @@ out="$root/dist/android"
 # the Go core is built the same way: one profile for both halves of the APK.
 skip_nsh=false
 abis=(arm64-v8a armeabi-v7a)
+# Empty means "nsh.json's id", the release identity.
+package_id=""
+name_suffix=""
+label=""
 # The SDK revision the script builds against. A newer one present on the
 # machine is fine and is used when the pinned one is missing; the pin exists so
 # a CI runner that installs exactly these gets the same result.
 build_tools_want=35.0.1
 platform_want=android-35
 
+step() { printf '\033[36m==>\033[0m %s\n' "$*"; }
+die() {
+    echo "error: $*" >&2
+    exit 1
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -o) out="$2"; shift 2 ;;
         --skip-nsh) skip_nsh=true; shift ;;
+        --coexist)
+            package_id=com.kitty.pro.test
+            shift
+            ;;
+        --package-id)
+            package_id="${2:-}"
+            [[ -n $package_id ]] || die "--package-id needs a package name"
+            shift 2
+            ;;
+        --label)
+            label="${2:-}"
+            [[ -n $label ]] || die "--label needs a name"
+            shift 2
+            ;;
         --abi)
             IFS=, read -r -a abis <<<"$2"
             shift 2
@@ -68,12 +101,6 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
-
-step() { printf '\033[36m==>\033[0m %s\n' "$*"; }
-die() {
-    echo "error: $*" >&2
-    exit 1
-}
 
 # --- toolchain -------------------------------------------------------------
 
@@ -265,6 +292,20 @@ build_number="${KITTY_VERSION_CODE:-$(($(date -u +%s) / 60))}"
 app_name="$(jq -er '.name' "$app/nsh.json")"
 application_id="$(jq -er '.id' "$app/nsh.json")"
 
+# The identity this APK installs under. Empty means the release one, so the
+# default build is byte-for-byte the same decision as before.
+package_id="${package_id:-$application_id}"
+[[ $package_id =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$ ]] ||
+    die "'$package_id' is not an Android package name"
+if [[ $package_id != "$application_id" ]]; then
+    # The file name is how the in-app updater tells assets apart; a coexist
+    # build must not be mistaken for the release APK of the same version.
+    [[ -n $name_suffix ]] || name_suffix="-${package_id##*.}"
+    # Two identical labels in the launcher would make the test build hard to
+    # find, and hard to tell from the app it is meant to sit beside.
+    [[ -n $label ]] || label="$app_name 测试"
+fi
+
 mkdir -p "$work" "$out"
 gen="$work/gen"
 classes="$work/classes"
@@ -275,9 +316,18 @@ stage="$work/stage"
 step "nsh package --target android"
 nsh_args=(--target android --app-version "$version" --build "$build_number")
 for abi in "${abis[@]}"; do nsh_args+=(--abi "$abi"); done
+# `--id` makes the runner NSH generates use the same identity as the manifest
+# below. Without it a coexist build would claim `com.kitty.pro` in its root
+# while installing as something else.
+[[ $package_id == "$application_id" ]] || nsh_args+=(--id "$package_id")
 if $skip_nsh; then
+    [[ $package_id == "$application_id" ]] ||
+        die "--skip-nsh reuses the release build's libnsh.so; a coexist build must run nsh package"
     step "reusing the libnsh.so from the last run"
 else
+    # A previous run may have left an APK under the release identity. Without
+    # this, `find` below could take that one and quietly ship the wrong id.
+    rm -rf "$work/nsh"
     (cd "$app" && nsh package "${nsh_args[@]}" -o "$work/nsh")
 fi
 nsh_apk="$(find "$work/nsh" -name '*.apk' -print 2>/dev/null | head -1)"
@@ -314,28 +364,44 @@ done
 step "resources"
 rm -rf "$gen" "$classes" "$work/res.zip"
 mkdir -p "$gen" "$classes"
-"$bt/aapt2" compile --dir "$bridge/res" -o "$work/res.zip"
-"$bt/aapt2" link -o "$work/base.apk" \
-    -I "$android_jar" \
-    --manifest "$bridge/AndroidManifest.xml" \
-    -R "$work/res.zip" \
-    --java "$gen" \
-    --min-sdk-version "$ui_api" \
-    --target-sdk-version "${platform#android-}" \
-    --version-code "$build_number" \
-    --version-name "$version" \
-    --auto-add-overlay
-# R.class rather than a Kotlin reference to it: the resource constants have to
-# exist before the bridge compiles, and javac is the shortest way to one.
-"$javac" -nowarn -proc:none -d "$classes" -cp "$android_jar" "$gen/com/kitty/pro/R.java"
+# The label is a resource, so a coexist build overrides it in a copy of the
+# resource tree rather than editing the repository or rewriting the manifest.
+res_dir="$bridge/res"
+if [[ -n $label ]]; then
+    res_dir="$work/res-src"
+    rm -rf "$res_dir"
+    cp -R "$bridge/res" "$res_dir"
+    label_xml="${label//&/&amp;}"
+    label_xml="${label_xml//</&lt;}"
+    label_xml="${label_xml//>/&gt;}"
+    printf '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <string name="kitty_app_name">%s</string>\n</resources>\n' \
+        "$label_xml" >"$res_dir/values/kitty_strings.xml"
+fi
+"$bt/aapt2" compile --dir "$res_dir" -o "$work/res.zip"
 
-# The manifest's package is the app's identity and has to agree with the id the
-# runtime is told about and with the `app_id` the root component sets. Three
-# places, one string; a mismatch installs under one name and stores its profile
-# under another.
+# The manifest's package is the app's identity and has to agree with the id
+# the runtime is told about. `--rename-manifest-package` rewrites only the
+# manifest; the resource table and R.java stay in `com.kitty.pro`, which is
+# what lets the Kotlin bridge keep referring to its own R without a change.
 manifest_package="$(sed -n 's/.*package="\([^"]*\)".*/\1/p' "$bridge/AndroidManifest.xml" | head -1)"
 [[ "$manifest_package" == "$application_id" ]] ||
     die "AndroidManifest.xml packages $manifest_package but nsh.json says $application_id"
+link_args=(link -o "$work/base.apk"
+    -I "$android_jar"
+    --manifest "$bridge/AndroidManifest.xml"
+    -R "$work/res.zip"
+    --java "$gen"
+    --min-sdk-version "$ui_api"
+    --target-sdk-version "${platform#android-}"
+    --version-code "$build_number"
+    --version-name "$version"
+    --auto-add-overlay)
+[[ "$manifest_package" == "$package_id" ]] ||
+    link_args+=(--rename-manifest-package "$package_id")
+"$bt/aapt2" "${link_args[@]}"
+# R.class rather than a Kotlin reference to it: the resource constants have to
+# exist before the bridge compiles, and javac is the shortest way to one.
+"$javac" -nowarn -proc:none -d "$classes" -cp "$android_jar" "$gen/com/kitty/pro/R.java"
 
 # --- 4. the bridge ---------------------------------------------------------
 
@@ -382,9 +448,25 @@ rm -rf "$work/dex" && mkdir -p "$work/dex"
 [[ -f "$work/dex/classes.dex" ]] || die "d8 produced no classes.dex"
 cp "$work/dex/classes.dex" "$stage/classes.dex"
 
-# What the runtime reads at startup to learn which app it is hosting.
+# NSH packages the theme's fonts and icons beside its app manifest. The APK
+# assembled below starts from aapt2's output, which knows none of them, so take
+# the whole asset tree from NSH's package before replacing its manifest with one
+# that names this app.
 mkdir -p "$stage/assets/nsh"
-jq -nc --arg id "$application_id" '{id: $id}' >"$stage/assets/nsh/app.json"
+if [[ -d "$work/nsh-x/assets" ]]; then
+    cp -R "$work/nsh-x/assets/." "$stage/assets/"
+fi
+
+# What the runtime reads at startup to learn which app it is hosting. Keep the
+# window block `nsh package` wrote beside it: NSH 0.7 builds the Android window
+# from this file before the Rust root runs, and a manifest that carries only an
+# id aborts there.
+if [[ -f "$work/nsh-x/assets/nsh/app.json" ]]; then
+    jq --arg id "$package_id" '.id = $id' \
+        "$work/nsh-x/assets/nsh/app.json" >"$stage/assets/nsh/app.json"
+else
+    jq -nc --arg id "$package_id" '{id: $id}' >"$stage/assets/nsh/app.json"
+fi
 
 # --- 6. assemble, align, sign ----------------------------------------------
 
@@ -395,7 +477,7 @@ rm -f "$unsigned"
 # ones aapt2 produced, then add what aapt2 does not know about.
 cp "$work/base.apk" "$unsigned"
 chmod u+w "$unsigned"
-(cd "$stage" && zip -q "$unsigned" classes.dex assets/nsh/app.json)
+(cd "$stage" && zip -q -r "$unsigned" classes.dex assets)
 # Deflated, because the manifest asks for `extractNativeLibs`: the installer
 # then copies every library out of the archive and into the app's `lib/`
 # directory, so the loader never reads them from the APK and there is nothing
@@ -450,7 +532,7 @@ fi
 # fat APK is what installs on either, and the matcher supports a name that
 # declares several groups.
 abi_name="$(IFS=-; echo "${abis[*]}")"
-signed="$out/${app_name// /-}-$abi_name-$version.apk"
+signed="$out/${app_name// /-}$name_suffix-$abi_name-$version.apk"
 sign_args=(sign --ks "$keystore"
     --ks-pass "pass:${NSH_KEYSTORE_PASSWORD:-android}"
     --key-pass "pass:${KITTY_KEY_PASSWORD:-${NSH_KEYSTORE_PASSWORD:-android}}")

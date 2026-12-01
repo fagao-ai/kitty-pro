@@ -7,58 +7,32 @@ use jni::{
     JNIEnv, JavaVM,
 };
 use std::{
-    ffi::{c_char, c_void},
+    ffi::c_char,
     path::PathBuf,
     ptr,
-    sync::atomic::{AtomicBool, Ordering},
 };
 
 const BRIDGE_CLASS: &str = "com.kitty.pro.KittyVpnBridge";
 const DNS_BRIDGE_CLASS: &str = "com.kitty.pro.AndroidDnsBridge";
 
-/// Teach `ndk-context` where the process's `JavaVM` and `Context` are.
+/// Kept for the Kotlin `attach` call, but NSH 0.7 owns `ndk-context`.
 ///
-/// Every function here reaches Java through `ndk_context::android_context`,
-/// which `ndk-glue` normally fills in before `main` — but an NSH app is a
-/// `cdylib` that an ordinary `Activity` loads, so nothing runs that glue and the
-/// lookup would panic. The Application calls this once with itself, before the
-/// core can be asked for anything; both pointers come from `JNIEnv`, which is
-/// the only place they are genuinely available, so Kotlin passes no addresses.
-///
-/// The reference it makes is deliberately never released: it names the
-/// Application, which lives as long as the process, and `ndk-context` has no way
-/// to replace one context with another.
+/// Its Android host sets the Application context when the first `NshView` is
+/// created. Initializing it here in `Application.onCreate` as well makes that
+/// later call abort, because `ndk-context` permits exactly one initialization
+/// per process. Every function in this module still reaches Java through
+/// `ndk_context::android_context()`, which NSH has filled in by the time the
+/// UI can ask the core for anything.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_kitty_pro_KittyVpnBridge_nativeInit(
-    env: JNIEnv,
+    _env: JNIEnv,
     _class: JClass,
     context: JObject,
 ) {
-    if context.is_null() || ANDROID_CONTEXT_INITIALIZED.swap(true, Ordering::SeqCst) {
-        // A second call would abort inside `initialize_android_context`, which
-        // asserts it is the first. The first registration is the one that counts.
-        return;
-    }
-    let initialized = (|| -> Result<(), CoreError> {
-        let vm = env.get_java_vm().map_err(jni_error)?;
-        let global = env.new_global_ref(&context).map_err(jni_error)?;
-        let vm_pointer = vm.get_java_vm_pointer() as *mut c_void;
-        let context_pointer = global.as_raw() as *mut c_void;
-        // Leak the global reference on purpose: dropping it here would leave
-        // `ndk-context` holding an address the VM has already reclaimed.
-        std::mem::forget(global);
-        // SAFETY: both come from a live `JNIEnv` in this call, and the context is
-        // the Application, which outlives every later use.
-        unsafe { ndk_context::initialize_android_context(vm_pointer, context_pointer) };
-        Ok(())
-    })();
-    if let Err(error) = initialized {
-        ANDROID_CONTEXT_INITIALIZED.store(false, Ordering::SeqCst);
-        android_log(&format!("failed to attach the Android runtime: {error}"));
+    if context.is_null() {
+        android_log("KittyVpnBridge.attach received a null context");
     }
 }
-
-static ANDROID_CONTEXT_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 /// Write to logcat under the tag the Kotlin half already uses.
 fn android_log(message: &str) {
