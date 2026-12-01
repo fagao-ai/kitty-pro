@@ -153,17 +153,23 @@ func (o *easyTierOutbound) DialContext(
 	metadata.Destination = destination
 	instance, err := o.runningInstance(ctx)
 	if err != nil {
+		easyTierDebugLog("dial unavailable: " + err.Error())
 		return nil, err
 	}
 	address, err := o.resolveIPv4(ctx, destination)
 	if err != nil {
+		easyTierDebugLog("resolve failed for " + destination.String() + ": " + err.Error())
 		return nil, err
 	}
 	networkName := N.NetworkName(network)
 	switch networkName {
 	case N.NetworkTCP:
 		o.logger.InfoContext(ctx, "outbound connection to ", destination)
-		return instance.Dial(ctx, "tcp4", address)
+		connection, err := instance.Dial(ctx, "tcp4", address)
+		if err != nil {
+			easyTierDebugLog("tcp dial " + address + " failed: " + err.Error())
+		}
+		return connection, err
 	case N.NetworkUDP:
 		o.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 		return instance.Dial(ctx, "udp4", address)
@@ -223,6 +229,7 @@ func (o *easyTierOutbound) loop() {
 		err := o.init()
 		if err != nil {
 			o.setError(err)
+			easyTierDebugLog("start failed: " + err.Error())
 			o.logger.Warn("easytier start failed: ", err, "; retry in ", backoff)
 			_ = o.shutdown()
 			if !o.waitRetry(backoff) {
@@ -232,6 +239,7 @@ func (o *easyTierOutbound) loop() {
 			continue
 		}
 		backoff = easyTierMinBackoff
+		easyTierDebugLog("instance running")
 		o.logger.Info("easytier instance is running")
 		o.serve()
 		_ = o.shutdown()
@@ -326,6 +334,7 @@ func (o *easyTierOutbound) serve() {
 			if !ok {
 				return
 			}
+			easyTierDebugLog("event " + event.Kind + ": " + event.Message)
 			if event.Kind == "peer_added" || event.Kind == "peer_removed" {
 				o.logger.Info("easytier ", event.Kind, ": ", event.Message)
 			} else {
@@ -692,6 +701,7 @@ type easyTierLogWriter struct {
 func (w easyTierLogWriter) Write(payload []byte) (int, error) {
 	message := strings.TrimSpace(string(payload))
 	if message != "" {
+		easyTierDebugLog("core: " + message)
 		w.logger.Info("easytier core: ", message)
 	}
 	return len(payload), nil

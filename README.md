@@ -61,6 +61,16 @@ EasyTier inside the embedded core as a sing-box `easytier` outbound.
   cannot loop back into Kitty's own tunnel. EasyTier's TCP and UDP control
   sockets and its hostname DNS queries all use sing-box's dialer for the same
   reason.
+- `ws://` and `wss://` peers work through a host-owned WebSocket tunnel. The
+  published `easytier-go` module cannot reach them — its embedded core is
+  built without the host-tunnel ABI — so the bridge vendors a fork under
+  `packages/singbox/bridge/third_party/easytier-go` that rebuilds the core
+  with `wasm-host-tunnel-outbound` and implements the six tunnel imports.
+  See `KITTY_FORK.md` there for the exact provenance and rebuild recipe.
+- A proxy node whose own server is a literal IP inside those CIDRs, or a
+  `*.et.net` name, gets `detour: easyTier`. That is what lets a company SOCKS5
+  at an overlay address be the exit while EasyTier supplies the path to it;
+  nodes outside the overlay keep dialing over the physical network.
 - `*.et.net` MagicDNS destinations are matched after protocol sniffing and
   resolve through the TUN DNS path. When TUN is off, use a literal overlay IP;
   the overlay data plane is IPv4-only and has no IPv6 EasyTier route.

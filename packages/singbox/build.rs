@@ -10,6 +10,26 @@ fn main() {
     println!("cargo:rerun-if-changed=bridge/file_owner_windows.go");
     println!("cargo:rerun-if-changed=bridge/file_owner_unix_test.go");
     println!("cargo:rerun-if-changed=bridge/android_bridge.go");
+    println!("cargo:rerun-if-changed=bridge/easytier_debug_android.go");
+    println!("cargo:rerun-if-changed=bridge/easytier_debug_other.go");
+    println!("cargo:rerun-if-changed=bridge/easytier_dns_android.go");
+    println!("cargo:rerun-if-changed=bridge/easytier_dns_other.go");
+    println!("cargo:rerun-if-changed=bridge/easytier_outbound.go");
+    println!("cargo:rerun-if-changed=bridge/easytier_platform.go");
+    println!("cargo:rerun-if-changed=bridge/easytier_ws_tunnel.go");
+    println!("cargo:rerun-if-changed=bridge/third_party/easytier-go/go.mod");
+    println!("cargo:rerun-if-changed=bridge/third_party/easytier-go/internal/artifact/easytier_core.wasm");
+    println!(
+        "cargo:rerun-if-changed=bridge/third_party/easytier-go/internal/artifact/provenance.go"
+    );
+    println!("cargo:rerun-if-changed=bridge/third_party/easytier-go/internal/hostabi/adapter.go");
+    println!("cargo:rerun-if-changed=bridge/third_party/easytier-go/internal/hostabi/tunnel.go");
+    println!("cargo:rerun-if-changed=bridge/third_party/easytier-go/internal/reactor/reactor.go");
+    println!("cargo:rerun-if-changed=bridge/third_party/easytier-go/internal/reactor/factory.go");
+    println!("cargo:rerun-if-changed=bridge/third_party/easytier-go/internal/reactor/tunnel.go");
+    println!("cargo:rerun-if-changed=bridge/third_party/easytier-go/internal/host/host.go");
+    println!("cargo:rerun-if-changed=bridge/third_party/easytier-go/platform/tunnel.go");
+    println!("cargo:rerun-if-changed=bridge/third_party/easytier-go/platform/environment.go");
     println!("cargo:rerun-if-changed=bridge/unified_urltest.go");
     println!("cargo:rerun-if-env-changed=HTTP_PROXY");
     println!("cargo:rerun-if-env-changed=HTTPS_PROXY");

@@ -2,7 +2,10 @@ module kitty-pro/singbox-bridge
 
 go 1.24.7
 
+replace github.com/easytier/easytier/easytier-go => ./third_party/easytier-go
+
 require (
+	github.com/coder/websocket v1.8.14
 	github.com/easytier/easytier/easytier-go v0.0.0-20261129143443-dbd665d247bf
 	github.com/sagernet/sing v0.8.11
 	github.com/sagernet/sing-box v1.13.14
@@ -18,7 +21,6 @@ require (
 	github.com/anytls/sing-anytls v0.0.11 // indirect
 	github.com/caddyserver/certmagic v0.25.2 // indirect
 	github.com/caddyserver/zerossl v0.1.5 // indirect
-	github.com/coder/websocket v1.8.14 // indirect
 	github.com/coreos/go-iptables v0.7.1-0.20240112124308-65c67c9f46e6 // indirect
 	github.com/cretz/bine v0.2.0 // indirect
 	github.com/database64128/netx-go v0.1.1 // indirect

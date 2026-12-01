@@ -37,7 +37,7 @@
 # $HOME/.local/kotlinc). jq reads nsh.json and `cargo metadata`.
 #
 # Usage: scripts/build-android.sh [-o OUT] [--skip-nsh] [--abi arm64-v8a]
-#            [--coexist | --package-id ID] [--label NAME]
+#            [--coexist | --package-id ID] [--label NAME] [--debuggable]
 #
 # A build with `--coexist` (or a different `--package-id`) installs beside the
 # release app instead of replacing it: Android identifies an app by package
@@ -61,6 +61,7 @@ abis=(arm64-v8a armeabi-v7a)
 package_id=""
 name_suffix=""
 label=""
+debuggable=false
 # The SDK revision the script builds against. A newer one present on the
 # machine is fine and is used when the pinned one is missing; the pin exists so
 # a CI runner that installs exactly these gets the same result.
@@ -90,6 +91,10 @@ while [[ $# -gt 0 ]]; do
             label="${2:-}"
             [[ -n $label ]] || die "--label needs a name"
             shift 2
+            ;;
+        --debuggable)
+            debuggable=true
+            shift
             ;;
         --abi)
             IFS=, read -r -a abis <<<"$2"
@@ -398,6 +403,10 @@ link_args=(link -o "$work/base.apk"
     --auto-add-overlay)
 [[ "$manifest_package" == "$package_id" ]] ||
     link_args+=(--rename-manifest-package "$package_id")
+# A test build occasionally needs `run-as` to seed a profile or read the app's
+# files. Release APKs are not debuggable, and the Play Store build must not be,
+# so this is opt-in rather than part of `--coexist`.
+$debuggable && link_args+=(--debug-mode)
 "$bt/aapt2" "${link_args[@]}"
 # R.class rather than a Kotlin reference to it: the resource constants have to
 # exist before the bridge compiles, and javac is the shortest way to one.

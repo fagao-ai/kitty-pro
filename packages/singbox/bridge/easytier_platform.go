@@ -21,6 +21,7 @@ func easyTierPlatformServices(dialer N.Dialer) platform.Services {
 		Sockets:     easyTierPlatform{dialer: dialer},
 		DNS:         easyTierDNS{dialer: dialer},
 		Environment: easyTierEnvironment{dialer: dialer},
+		Tunnels:     easyTierWebSocketTunnels{dialer: dialer},
 	}
 }
 
@@ -89,17 +90,29 @@ type easyTierDNS struct {
 	dialer N.Dialer
 }
 
-func (d easyTierDNS) resolver() *net.Resolver {
+// Android has no /etc/resolv.conf. The Go resolver used by the EasyTier guest
+// therefore starts with no server at all, which is what made every peer URL
+// fail with `take_dns_resolve failed with code -3`. These are bootstrap
+// resolvers for EasyTier's own peer/STUN hostnames only; application DNS keeps
+// using sing-box's DNS. Two addresses are tried in order because one may be
+// blocked on a given mobile network.
+var easyTierBootstrapDNS = []string{"223.5.5.5:53", "119.29.29.29:53"}
+
+func (d easyTierDNS) resolver(server string) *net.Resolver {
 	return &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			destination := M.ParseSocksaddr(address)
-			if !destination.IsValid() {
-				return nil, fmt.Errorf("easytier: invalid DNS resolver address %q", address)
-			}
-			return d.dialer.DialContext(ctx, network, destination)
+			return easyTierBootstrapDial(d.dialer, ctx, network, server)
 		},
 	}
+}
+
+func (d easyTierDNS) resolvers() []*net.Resolver {
+	resolvers := make([]*net.Resolver, 0, len(easyTierBootstrapDNS))
+	for _, server := range easyTierBootstrapDNS {
+		resolvers = append(resolvers, d.resolver(server))
+	}
+	return resolvers
 }
 
 func (d easyTierDNS) LookupIP(ctx context.Context, query platform.DNSQuery) ([]netip.Addr, error) {
@@ -113,38 +126,57 @@ func (d easyTierDNS) LookupIP(ctx context.Context, query platform.DNSQuery) ([]n
 	case 6:
 		network = "ip6"
 	}
-	addresses, err := d.resolver().LookupIP(ctx, network, query.Host)
-	if err != nil {
-		return nil, err
-	}
-	result := make([]netip.Addr, 0, len(addresses))
-	for _, address := range addresses {
-		if parsed, ok := netip.AddrFromSlice(address); ok {
-			result = append(result, parsed.Unmap())
+	var lastErr error
+	for index, resolver := range d.resolvers() {
+		server := easyTierBootstrapDNS[index]
+		easyTierDebugLog("resolve " + query.Host + " via " + server)
+		addresses, err := resolver.LookupIP(ctx, network, query.Host)
+		if err != nil {
+			easyTierDebugLog("resolve " + query.Host + " via " + server + " failed: " + err.Error())
+			lastErr = err
+			continue
 		}
+		result := make([]netip.Addr, 0, len(addresses))
+		for _, address := range addresses {
+			if parsed, ok := netip.AddrFromSlice(address); ok {
+				result = append(result, parsed.Unmap())
+			}
+		}
+		easyTierDebugLog(fmt.Sprintf("resolve %s -> %v", query.Host, result))
+		return result, nil
 	}
-	return result, nil
+	return nil, lastErr
 }
 
 func (d easyTierDNS) LookupTXT(ctx context.Context, query platform.DNSQuery) (string, error) {
-	records, err := d.resolver().LookupTXT(ctx, strings.TrimSuffix(query.Host, "."))
-	if err != nil {
-		return "", err
+	var lastErr error
+	for _, resolver := range d.resolvers() {
+		records, err := resolver.LookupTXT(ctx, strings.TrimSuffix(query.Host, "."))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return strings.Join(records, ""), nil
 	}
-	return strings.Join(records, ""), nil
+	return "", lastErr
 }
 
 func (d easyTierDNS) LookupSRV(ctx context.Context, query platform.DNSQuery) ([]*net.SRV, error) {
-	_, records, err := d.resolver().LookupSRV(
-		ctx,
-		"",
-		"",
-		strings.TrimSuffix(query.Host, "."),
-	)
-	if err != nil {
-		return nil, err
+	var lastErr error
+	for _, resolver := range d.resolvers() {
+		_, records, err := resolver.LookupSRV(
+			ctx,
+			"",
+			"",
+			strings.TrimSuffix(query.Host, "."),
+		)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return records, nil
 	}
-	return records, nil
+	return nil, lastErr
 }
 
 type easyTierEnvironment struct {

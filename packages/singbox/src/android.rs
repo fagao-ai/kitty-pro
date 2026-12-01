@@ -6,11 +6,7 @@ use jni::{
     sys::{jint, jstring},
     JNIEnv, JavaVM,
 };
-use std::{
-    ffi::c_char,
-    path::PathBuf,
-    ptr,
-};
+use std::{ffi::c_char, path::PathBuf, ptr};
 
 const BRIDGE_CLASS: &str = "com.kitty.pro.KittyVpnBridge";
 const DNS_BRIDGE_CLASS: &str = "com.kitty.pro.AndroidDnsBridge";

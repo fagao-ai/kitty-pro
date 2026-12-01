@@ -16,8 +16,12 @@ import (
 	"net"
 	"path/filepath"
 	"sync"
+	"unsafe"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/experimental/libbox"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/service"
 )
 
 type androidService struct {
@@ -47,7 +51,7 @@ func startAndroid(configContent string, tunFD int32, dataPath string) error {
 	}
 	androidLogs.reset()
 
-	server, err := libbox.NewCommandServer(&androidCommandHandler{}, &androidPlatform{tunFD: tunFD})
+	server, err := newAndroidCommandServer(&androidCommandHandler{}, &androidPlatform{tunFD: tunFD})
 	if err != nil {
 		return err
 	}
@@ -114,7 +118,7 @@ func probeAndroid(configContent string, nodeTags []string, probeURL string, data
 		return probeAndroidServer(runningService.server, nodeTags, probeURL), nil
 	}
 
-	server, err := libbox.NewCommandServer(&androidCommandHandler{}, &androidPlatform{})
+	server, err := newAndroidCommandServer(&androidCommandHandler{}, &androidPlatform{})
 	if err != nil {
 		return nil, err
 	}
@@ -231,6 +235,35 @@ func kitty_singbox_android_set_log_enabled(enabled C.int) {
 }
 
 type androidCommandHandler struct{}
+
+// libbox builds the context its daemon starts from and offers no way to pass a
+// custom outbound registry. The daemon then calls include.Context, which keeps
+// a registry already present in that context but otherwise installs only the
+// built-in one. Without this injection the config's `easytier` outbound is
+// rejected while decoding, before EasyTier ever starts.
+//
+// StartedService stores that context in its first field. go.mod pins sing-box
+// to v1.13.14, so the layout is fixed for the version this bridge is built
+// against; bumping sing-box means checking this shim.
+type startedServicePrefix struct {
+	ctx context.Context
+}
+
+func newAndroidCommandServer(
+	handler libbox.CommandServerHandler,
+	platform libbox.PlatformInterface,
+) (*libbox.CommandServer, error) {
+	server, err := libbox.NewCommandServer(handler, platform)
+	if err != nil {
+		return nil, err
+	}
+	state := (*startedServicePrefix)(unsafe.Pointer(server.StartedService))
+	registry := includeOutboundRegistryWithEasyTier()
+	ctx := service.ContextWith[option.OutboundOptionsRegistry](state.ctx, registry)
+	ctx = service.ContextWith[adapter.OutboundRegistry](ctx, registry)
+	state.ctx = ctx
+	return server, nil
+}
 
 func (*androidCommandHandler) ServiceStop() error   { return nil }
 func (*androidCommandHandler) ServiceReload() error { return nil }

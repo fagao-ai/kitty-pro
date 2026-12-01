@@ -423,10 +423,16 @@ crate follows that model: the Settings card writes an `easytier` outbound into t
 Go bridge runs the upstream EasyTier core through `easytier-go`/wazero. The bridge gives it a
 private state directory beside `profile.json` (not Android's unreliable `UserCacheDir`), sends its
 control sockets through sing-box's dialer, and disables EasyTier's own TUN with
-`no_tun = true`. Overlay CIDRs and sniffed `*.et.net` names route to the outbound before the
-private-IP direct rule, so `10.144.x.x` does not disappear into "local network". The overlay data
-plane is IPv4-only, and the settings — including the network secret — are deliberately device-local
-and absent from `SyncSnapshot`.
+`no_tun = true`. `wss://` peers ride a host-owned WebSocket tunnel: the published `easytier-go`
+cannot open them (its core lacks the host-tunnel ABI), so the bridge vendors a fork under
+`packages/singbox/bridge/third_party/easytier-go` with a core rebuilt for
+`wasm-host-tunnel-outbound` and the tunnel imports implemented in Go; the TCP hop still goes
+through sing-box's dialer. Overlay CIDRs and sniffed `*.et.net` names route to the outbound before the
+private-IP direct rule, so `10.144.x.x` does not disappear into "local network". A proxy node whose
+server is an overlay IP or a `*.et.net` name is given `detour: easyTier`, so a company SOCKS5 on
+the overlay can be the exit without its own address being dialed over the physical network. Nodes
+outside the overlay keep their normal path. The overlay data plane is IPv4-only, and the settings —
+including the network secret — are deliberately device-local and absent from `SyncSnapshot`.
 
 **A card is withheld when the platform can fill none of it.** 启动与终端 drew its heading above a
 login-item switch that `Autostart::is_supported` had already (correctly) refused to draw, because a

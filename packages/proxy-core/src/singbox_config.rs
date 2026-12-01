@@ -1,7 +1,7 @@
 use crate::{
     dns_override_match_supported, dns_override_matches, normalize_custom_rule_value,
-    ConnectionRequest, CustomRule, CustomRuleAction, CustomRuleMatch, DnsOverride, ProxyAuth,
-    ProxyGroup, ProxyGroupKind, ProxyNode, ProxyProtocol, TunnelMode,
+    ConnectionRequest, CustomRule, CustomRuleAction, CustomRuleMatch, DnsOverride,
+    EasyTierSettings, ProxyAuth, ProxyGroup, ProxyGroupKind, ProxyNode, ProxyProtocol, TunnelMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -18,6 +18,7 @@ const SECURE_DNS_SERVER_NAME: &str = "cloudflare-dns.com";
 const PROXY_ENDPOINT_DNS_SERVER: &str = "1.12.12.12";
 const PROXY_ENDPOINT_DNS_SERVER_NAME: &str = "doh.pub";
 pub const EASY_TIER_OUTBOUND: &str = "easyTier";
+const EASY_TIER_DNS_ZONE: &str = "et.net";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleSetCachePaths {
@@ -91,7 +92,13 @@ pub fn build_singbox_config(request: &ConnectionRequest, options: &SingBoxOption
     let mut outbounds: Vec<Value> = request
         .nodes
         .iter()
-        .map(|node| node_to_outbound(node, &request.dns_overrides))
+        .map(|node| {
+            node_to_outbound(
+                node,
+                &request.dns_overrides,
+                request.easy_tier.is_active().then_some(&request.easy_tier),
+            )
+        })
         .collect();
     if request.easy_tier.is_active() {
         outbounds.push(easy_tier_outbound(&request.easy_tier));
@@ -156,7 +163,7 @@ pub fn build_singbox_config(request: &ConnectionRequest, options: &SingBoxOption
             }));
         }
         rules.push(json!({
-            "domain_suffix": ["et.net"],
+            "domain_suffix": [EASY_TIER_DNS_ZONE],
             "action": "route",
             "outbound": EASY_TIER_OUTBOUND,
         }));
@@ -567,7 +574,11 @@ pub fn extract_proxy_groups(config: &Value) -> Vec<ProxyGroup> {
         .collect()
 }
 
-fn node_to_outbound(node: &ProxyNode, dns_overrides: &[DnsOverride]) -> Value {
+fn node_to_outbound(
+    node: &ProxyNode,
+    dns_overrides: &[DnsOverride],
+    easy_tier: Option<&EasyTierSettings>,
+) -> Value {
     let mut object = Map::new();
     object.insert(
         "type".to_string(),
@@ -585,6 +596,15 @@ fn node_to_outbound(node: &ProxyNode, dns_overrides: &[DnsOverride]) -> Value {
     object.insert("tag".to_string(), json!(node.tag));
     object.insert("server".to_string(), json!(node.server));
     object.insert("server_port".to_string(), json!(node.port));
+    // A node whose server lives on the overlay cannot be dialed over the
+    // physical network. `detour` makes the node's own connection go through
+    // EasyTier first, which is what lets a company SOCKS5 at an overlay
+    // address serve as the exit while EasyTier supplies the path to it.
+    if let Some(settings) = easy_tier {
+        if easy_tier_carries_server(&node.server, settings) {
+            object.insert("detour".to_string(), json!(EASY_TIER_OUTBOUND));
+        }
+    }
     // Defense in depth: normally the route-level `resolve` rule pre-resolves
     // the node host with the dedicated DNS before dialing, so this
     // `domain_resolver` never runs. It stays as a fallback for dial paths that
@@ -739,7 +759,7 @@ fn easy_tier_outbound(settings: &crate::EasyTierSettings) -> Value {
             .map(|peer| peer.trim())
             .filter(|peer| !peer.is_empty())
             .collect::<Vec<_>>(),
-        "tld_dns_zone": "et.net",
+        "tld_dns_zone": EASY_TIER_DNS_ZONE,
     });
     if settings.hostname.trim().is_empty() {
         outbound.as_object_mut().unwrap().remove("hostname");
@@ -748,6 +768,27 @@ fn easy_tier_outbound(settings: &crate::EasyTierSettings) -> Value {
         outbound.as_object_mut().unwrap().remove("ipv4");
     }
     outbound
+}
+
+/// Whether a proxy node's own server is reached through the EasyTier overlay.
+///
+/// Literal IPv4 addresses are matched against the configured overlay CIDRs;
+/// MagicDNS names use the same `et.net` zone the outbound resolves. Other
+/// hostnames are left to the normal resolver: matching every domain would send
+/// public nodes through the overlay too, which is not what a route list says.
+fn easy_tier_carries_server(server: &str, settings: &EasyTierSettings) -> bool {
+    let server = server.trim().trim_end_matches('.').to_ascii_lowercase();
+    if server.is_empty() {
+        return false;
+    }
+    if let Ok(IpAddr::V4(address)) = server.parse::<IpAddr>() {
+        return settings
+            .route_cidrs()
+            .iter()
+            .filter_map(|cidr| cidr.parse::<ipnet::Ipv4Net>().ok())
+            .any(|network| network.contains(&address));
+    }
+    server == EASY_TIER_DNS_ZONE || server.ends_with(&format!(".{EASY_TIER_DNS_ZONE}"))
 }
 
 fn transport_to_value(node: &ProxyNode) -> Value {
@@ -1827,6 +1868,52 @@ http://192.0.2.10:8081#Duplicate",
         assert_eq!(
             config["inbounds"][1]["route_exclude_address"],
             json!(["127.0.0.1/32", "198.51.100.10/32"])
+        );
+    }
+
+    #[test]
+    fn proxy_nodes_on_the_overlay_detour_through_easy_tier() {
+        let nodes = parse_subscription(
+            "socks5://10.144.0.2:1080#office\n\
+             socks5://1.1.1.1:1080#public\n\
+             socks5://proxy.et.net:1080#magic",
+        )
+        .nodes;
+        let request = ConnectionRequest {
+            selected_tag: nodes[0].tag.clone(),
+            nodes,
+            proxy_server_nameservers: Vec::new(),
+            mode: TunnelMode::Rule,
+            tun: true,
+            allow_lan: false,
+            custom_rules: Vec::new(),
+            dns_overrides: Vec::new(),
+            config_script: None,
+            group_selections: HashMap::new(),
+            easy_tier: crate::EasyTierSettings {
+                enabled: true,
+                network_name: "office".into(),
+                network_secret: "secret".into(),
+                hostname: "phone".into(),
+                ipv4: "10.144.0.10/24".into(),
+                peers: vec!["tcp://198.51.100.10:11010".into()],
+                routes: Vec::new(),
+            },
+        };
+
+        let config = build_singbox_config(&request, &SingBoxOptions::default());
+        let outbounds = config["outbounds"].as_array().expect("outbounds");
+        let find = |server: &str| {
+            outbounds
+                .iter()
+                .find(|outbound| outbound["server"] == server)
+                .expect("node outbound")
+        };
+        assert_eq!(find("10.144.0.2")["detour"], EASY_TIER_OUTBOUND);
+        assert_eq!(find("proxy.et.net")["detour"], EASY_TIER_OUTBOUND);
+        assert!(
+            find("1.1.1.1").get("detour").is_none(),
+            "a public node must keep dialing over the physical network"
         );
     }
 }
