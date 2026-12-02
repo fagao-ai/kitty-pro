@@ -516,6 +516,11 @@ pub fn section_header(
         .gap_3()
         .child(
             text(move || i18n::tr(&title))
+                // The trailing slot is a badge or a status line that must not shrink, so the
+                // title is the half that gives way. Without the zero floor an English title
+                // keeps its intrinsic width and pushes the badge off a phone's edge.
+                .flex_1()
+                .min_w(px(0.0))
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().card_foreground),

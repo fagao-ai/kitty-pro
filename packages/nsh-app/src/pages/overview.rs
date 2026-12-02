@@ -245,31 +245,21 @@ fn selected_node_line(store: AppStore) -> impl IntoElement {
 /// A core that will not report is the one failure the user can act on, so the
 /// note names the retry rather than only the problem.
 fn unavailable_note(store: AppStore) -> impl IntoElement {
-    view()
-        .flex_col()
-        .gap_3()
-        .p_3()
-        .rounded(theme::radius_tile())
-        .bg(move || domain::core_tint(false, "unavailable").wash())
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    controls::icon(Icon::CircleAlert, 16.0)
-                        .text_color(move || domain::core_tint(false, "unavailable").foreground()),
-                )
-                .child(
-                    text(move || i18n::tr("内核不可用，请重新检测；若仍失败，请检查服务是否运行、端口是否被占用。"))
-                        .text_xs()
-                        .text_color(move || domain::core_tint(false, "unavailable").foreground()),
-                ),
-        )
-        .child(view().flex_row().gap_2().child(controls::secondary_button(
+    // The shared note for the same reason `pending_banner` below uses it: assembled by hand,
+    // the sentence was a bare flex item whose floor is its content width, so on a phone the
+    // 说明 ran off the right edge instead of wrapping. The control gives it `flex_1` with a
+    // zero floor and lays the retry beside it. The suite cannot boot a core-less desktop —
+    // `SingBox::discover` always answers — so this note's geometry rides on the control's own
+    // test, `a_note_with_its_action_fits_a_phone`, exactly as the banner's does.
+    controls::inline_note_with(
+        domain::core_tint(false, "unavailable"),
+        Icon::CircleAlert,
+        "内核不可用，请重新检测；若仍失败，请检查服务是否运行、端口是否被占用。",
+        Some(controls::secondary_button(
             "重新检测内核",
             move || store.refresh_status(),
-        )))
+        )),
+    )
 }
 
 /// Local edits the running core has not taken yet. Naming the gap is what makes

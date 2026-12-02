@@ -240,18 +240,23 @@ fn summary_row(store: AppStore, tab: Tab) -> impl IntoElement {
         .justify_between()
         .gap_3()
         .child(
-            // `tr` outside the match, not inside it: the closure returns a *key* either way, and
-            // a closure that computes a key without looking it up is the version of the frozen-
-            // label bug that still re-runs on every poll.
-            text(move || {
-                let key = match tab {
-                    Tab::Routing => routing_summary(store),
-                    Tab::Dns => "命中域名用专用 DNS 解析并直连，任何分流模式都生效".to_owned(),
-                };
-                i18n::tr(&key)
-            })
-            .text_xs()
-            .text_color(theme::text_faint()),
+            // The sentence shares its row with the refresh action, so it takes the probe row's
+            // guard — `flex_1` with a zero floor — or the DNS tab's line keeps its intrinsic
+            // width and lays 更新规则 off a phone's right edge.
+            view().flex_1().min_w(px(0.0)).child(
+                // `tr` outside the match, not inside it: the closure returns a *key* either way,
+                // and a closure that computes a key without looking it up is the version of the
+                // frozen-label bug that still re-runs on every poll.
+                text(move || {
+                    let key = match tab {
+                        Tab::Routing => routing_summary(store),
+                        Tab::Dns => "命中域名用专用 DNS 解析并直连，任何分流模式都生效".to_owned(),
+                    };
+                    i18n::tr(&key)
+                })
+                .text_xs()
+                .text_color(theme::text_faint()),
+            ),
         )
         .child(when(
             move || tab == Tab::Routing,
@@ -1078,7 +1083,8 @@ fn dns_list(store: AppStore) -> impl IntoElement {
                     .map(|item| item.id.to_string())
                     .collect::<Vec<_>>()
             })
-            .estimated_item_size(px(64.0))
+            // Two lanes on a touch-width surface, as the routing list's estimate says.
+            .estimated_item_size(if is_desktop() { px(64.0) } else { px(104.0) })
             .separator(|| {
                 view()
                     .h(px(1.0))
@@ -1105,11 +1111,7 @@ fn dns_list(store: AppStore) -> impl IntoElement {
 /// `Direct` there, the resolver here. The kind is always shown now, not only when it is unusual,
 /// because a list where one row has a second line and the next does not reads as a row that is
 /// missing something.
-fn dns_row(
-    store: AppStore,
-    item: Memo<Option<DnsOverride>>,
-    position: Memo<usize>,
-) -> impl IntoElement {
+fn dns_row(store: AppStore, item: Memo<Option<DnsOverride>>, position: Memo<usize>) -> AnyElement {
     let id = move || item.with(|item| item.as_ref().map(|item| item.id));
     let value = move || {
         item.with(|item| {
@@ -1118,6 +1120,14 @@ fn dns_row(
                 .unwrap_or_default()
         })
     };
+    // The routing list's surface rule, applied here for the same reason: a switch, a resolver
+    // pill and a delete button beside the value fit a desktop line, but on a touch-width
+    // surface they only fit by squeezing the domain to nothing and laying the delete button
+    // past the card edge. Two lanes instead — identity and resolver above, switch and delete
+    // below — exactly as `phone_rule_row` splits.
+    if !is_desktop() {
+        return phone_dns_row(store, item, position, id, value).into_element();
+    }
     view()
         .w_full()
         .flex_row()
@@ -1208,6 +1218,106 @@ fn dns_row(
                 }
             },
         ))
+        .into_element()
+}
+
+/// The DNS row on a touch-width surface: the same two lanes the routing row wraps into, with
+/// the resolver pill in the identity lane's trailing slot — the slot the routing row spends on
+/// its action pill — so the two lists still read as one thing.
+fn phone_dns_row(
+    store: AppStore,
+    item: Memo<Option<DnsOverride>>,
+    position: Memo<usize>,
+    id: impl Fn() -> Option<u64> + Copy + 'static,
+    value: impl Fn() -> String + Copy + 'static,
+) -> impl IntoElement {
+    view()
+        .w_full()
+        .flex_col()
+        .gap_3()
+        .px_5()
+        .py_3()
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    text(move || (position.get() + 1).to_string())
+                        .text_xs()
+                        .font_family(theme::font_mono())
+                        .w(px(24.0))
+                        .flex_shrink_0()
+                        .text_color(theme::text_faint()),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            text(value)
+                                .text_sm()
+                                .font_family(theme::font_mono())
+                                .number_of_lines(1)
+                                .text_color(move || base_theme().card_foreground),
+                        )
+                        .child(
+                            text(move || {
+                                item.with(|item| {
+                                    item.as_ref()
+                                        .map(|item| {
+                                            i18n::tr(domain::custom_rule_match_label(
+                                                item.match_type,
+                                            ))
+                                        })
+                                        .unwrap_or_default()
+                                })
+                            })
+                            .text_xs()
+                            .text_color(theme::text_faint()),
+                        ),
+                )
+                .child(controls::badge(
+                    move || {
+                        item.with(|item| {
+                            item.as_ref()
+                                .map(|item| item.server.clone())
+                                .unwrap_or_default()
+                        })
+                    },
+                    || theme::Tint::Dns,
+                )),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(controls::switch_state(
+                    move || Some(i18n::fill("启用 {} 的专用 DNS", &[&(value())]).into()),
+                    move || item.with(|item| item.as_ref().is_some_and(|item| item.enabled)),
+                    || false,
+                    move |_: bool| {
+                        if let Some(id) = id() {
+                            store.toggle_dns_override(id);
+                        }
+                    },
+                ))
+                .child(controls::icon_button(
+                    move || Icon::Trash2,
+                    move || i18n::fill("删除 {} 的专用 DNS", &[&(value())]).into(),
+                    move || {
+                        if let Some(id) = id() {
+                            store.delete_dns_override(id);
+                        }
+                    },
+                )),
+        )
 }
 
 /// Whether this row is a process rule, for the note that only applies when one exists.

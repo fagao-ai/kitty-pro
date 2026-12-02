@@ -1384,6 +1384,7 @@ fn conflict_panel(store: AppStore) -> impl IntoElement {
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .gap_2()
                 .child(controls::secondary_button_state(
                     "下载覆盖本机",

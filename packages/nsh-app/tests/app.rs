@@ -431,6 +431,77 @@ fn a_phone_rule_row_keeps_its_actions_on_screen() {
     }
 }
 
+/// The DNS row wraps on a phone exactly as the routing row does: identity and resolver above,
+/// switch and delete below. One line held them all only by squeezing the domain to nothing and
+/// laying the delete button past the card edge — the bug `a_phone_rule_row_keeps_its_actions_on_screen`
+/// already pins on the other list.
+#[test]
+fn a_phone_dns_row_keeps_its_actions_on_screen() {
+    let profile = Profile::claim("a_phone_dns_row_keeps_its_actions_on_screen");
+    profile.seed(PROFILE_TWO_DNS);
+    for width in [360.0, 390.0, 412.0] {
+        let app = phoned_at(&profile, width, STATUS_BAR);
+        let (mut app, sink) = observing(app);
+        app.wait_for("总览").unwrap();
+        app.press("规则").unwrap();
+        app.press("专用 DNS").unwrap();
+        app.wait_for("et.net").unwrap();
+
+        let delete = app
+            .screen()
+            .press_target("role:button[删除 et.net 的专用 DNS]")
+            .unwrap()
+            .expect("the row has no delete action");
+        let drawn = sink.lock().unwrap();
+        let right = |node: u32| {
+            let (x, _) = drawn.origin_in_root(node);
+            x + drawn.frame(node).size.width.0
+        };
+        assert!(
+            right(delete) <= width,
+            "the DNS row's delete reaches x {} of a {width}pt phone row",
+            right(delete)
+        );
+        let resolver = drawn.only_mounted_node_with_text("100.100.100.101");
+        assert!(
+            right(resolver) <= width,
+            "the resolver badge reaches x {} of a {width}pt phone row",
+            right(resolver)
+        );
+        let value = drawn.only_mounted_node_with_text("et.net");
+        let (_, value_y) = drawn.origin_in_root(value);
+        let (_, delete_y) = drawn.origin_in_root(delete);
+        assert!(
+            delete_y > value_y,
+            "the delete at y {delete_y} is not below the value at y {value_y}"
+        );
+    }
+}
+
+/// The tab summary's row is a `justify_between` whose trailing slot is the routing tab's
+/// 更新规则. The sentence needs the probe row's guard — `flex_1` with a zero floor — or it keeps
+/// its intrinsic width; the DNS line is the long one, and English makes it longer still.
+#[test]
+fn the_dns_summary_fits_a_phone() {
+    let profile = Profile::claim("the_dns_summary_fits_a_phone");
+    profile.seed(PROFILE_TWO_DNS);
+    let app = phoned_at(&profile, 360.0, STATUS_BAR);
+    let (mut app, sink) = observing(app);
+    app.wait_for("总览").unwrap();
+    app.press("规则").unwrap();
+    app.press("专用 DNS").unwrap();
+    app.wait_for("et.net").unwrap();
+
+    let drawn = sink.lock().unwrap();
+    let summary = drawn.only_mounted_node_with_text("命中域名用专用 DNS");
+    let (x, _) = drawn.origin_in_root(summary);
+    let right = x + drawn.frame(summary).size.width.0;
+    assert!(
+        right <= 360.0,
+        "the DNS summary reaches x {right} of a 360pt phone"
+    );
+}
+
 #[test]
 fn the_rules_page_lists_nothing_and_keeps_its_form_closed() {
     let (mut app, _profile) =

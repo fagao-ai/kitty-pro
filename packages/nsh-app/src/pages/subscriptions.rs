@@ -232,6 +232,10 @@ fn row(store: AppStore, item: ReadSignal<Subscription>) -> impl IntoElement {
                 .child(
                     view()
                         .flex_row()
+                        // The badges are facts a row cannot drop, so the lane wraps rather than
+                        // squeezing the count or pushing 当前使用 past the row's buttons. English
+                        // asks more of this line than Chinese: "2 nodes · Ignore 1 · In use".
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .child(

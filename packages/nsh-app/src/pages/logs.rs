@@ -98,12 +98,16 @@ pub fn logs(store: AppStore) -> impl IntoElement {
                 .child(
                     view()
                         .flex_row()
+                        // The chip and the clear action keep their size, so the search is the
+                        // half that gives way; on the narrowest phones the row wraps instead of
+                        // laying 清空日志 off the card's edge.
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .child(
                             view()
                                 .flex_1()
-                                .min_w(px(0.0))
+                                .min_w(px(160.0))
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
@@ -260,7 +264,8 @@ fn log_list(
         .border_1()
         .border_color(move || base_theme().border)
         .bg(move || base_theme().card)
-        .child(header_row())
+        // The column names belong to the desktop table; the phone row carries its own words.
+        .child(when(is_desktop, header_row))
         .child(
             virtual_list(
                 move || rows.with(Vec::len),
@@ -276,7 +281,7 @@ fn log_list(
                         .collect::<Vec<_>>()
                 })
             })
-            .estimated_item_size(px(44.0))
+            .estimated_item_size(if is_desktop() { px(44.0) } else { px(52.0) })
             .separator(|| {
                 view()
                     .h(px(1.0))
@@ -387,8 +392,15 @@ fn jump_to_latest(
         )
 }
 
-fn log_row(entry: Memo<Option<CoreLogEntry>>) -> impl IntoElement {
+fn log_row(entry: Memo<Option<CoreLogEntry>>) -> AnyElement {
     let route = move || entry.with(|entry| entry.as_ref().and_then(|entry| entry.route.clone()));
+    // The table's lanes are fixed and add up to some 800pt before the message column even
+    // starts, so on a touch-width surface every lane past 目标 sat off the screen with no way
+    // to scroll to it. The phone keeps the same facts in two lines instead — decision, host
+    // and exit above; time, chain and message below — the routing list's surface rule again.
+    if !is_desktop() {
+        return phone_log_row(entry, route).into_element();
+    }
     view()
         .w_full()
         .flex_row()
@@ -527,6 +539,112 @@ fn log_row(entry: Memo<Option<CoreLogEntry>>) -> impl IntoElement {
             .min_w(px(0.0))
             .number_of_lines(1)
             .text_color(theme::text_soft()),
+        )
+        .into_element()
+}
+
+/// The log row on a touch-width surface. The header's column names belong to the desktop
+/// table only; here each line carries its own words, so nothing needs a lane to be read.
+fn phone_log_row(
+    entry: Memo<Option<CoreLogEntry>>,
+    route: impl Fn() -> Option<api::RouteLogDetail> + Copy + 'static,
+) -> impl IntoElement {
+    view()
+        .w_full()
+        .flex_col()
+        .gap_1()
+        .px_5()
+        .py_2()
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(when(
+                    move || route().is_some(),
+                    move || {
+                        controls::badge(
+                            move || {
+                                route()
+                                    .map(|route| {
+                                        domain::route_decision_label(route.decision).to_owned()
+                                    })
+                                    .unwrap_or_default()
+                            },
+                            move || {
+                                route().map_or(theme::Tint::Neutral, |route| {
+                                    domain::route_decision_tint(route.decision)
+                                })
+                            },
+                        )
+                    },
+                ))
+                .child(when(
+                    move || route().is_none(),
+                    move || {
+                        text(move || {
+                            entry
+                                .with(|entry| entry.as_ref().map(|entry| entry.level.clone()))
+                                .unwrap_or_default()
+                                .to_uppercase()
+                        })
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_family(theme::font_mono())
+                        .flex_shrink_0()
+                        .text_color(move || base_theme().muted_foreground)
+                    },
+                ))
+                .child(
+                    text(move || {
+                        route()
+                            .map(|route| route.host)
+                            .unwrap_or_else(|| "—".to_owned())
+                    })
+                    .text_xs()
+                    .font_family(theme::font_mono())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .number_of_lines(1)
+                    .text_color(move || base_theme().card_foreground),
+                )
+                .child(
+                    text(move || {
+                        route()
+                            .map(|route| route.outbound_tag)
+                            .unwrap_or_else(|| "-".to_owned())
+                    })
+                    .text_xs()
+                    .font_family(theme::font_mono())
+                    .flex_shrink_0()
+                    .text_color(theme::text_soft()),
+                ),
+        )
+        .child(
+            text(move || {
+                let held = entry.get();
+                let Some(held) = held.as_ref() else {
+                    return String::new();
+                };
+                let mut line = held.timestamp.clone();
+                if let Some(route) = &held.route {
+                    let hops = domain::route_chain_hops(route);
+                    if !hops.is_empty() {
+                        line.push_str(" · ");
+                        line.push_str(&hops.join(" → "));
+                    }
+                }
+                if !held.message.is_empty() {
+                    line.push_str(" · ");
+                    line.push_str(&held.message);
+                }
+                line
+            })
+            .text_size(px(10.0))
+            .font_family(theme::font_mono())
+            .number_of_lines(1)
+            .text_color(theme::text_faint()),
         )
 }
 

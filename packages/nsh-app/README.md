@@ -305,6 +305,25 @@ routing row uses two lanes: value, kind and action first, then the switch and ro
 icon buttons plus a switch do not fit beside a readable value at 360–412pt, which is why the
 trailing icons used to leave the card. The desktop keeps the original one-line row.
 
+The DNS row follows the same surface rule (`phone_dns_row`): value, kind and the resolver pill
+above, switch and delete below — its one line held them all only by squeezing the domain and
+laying the delete past the card edge. `a_phone_dns_row_keeps_its_actions_on_screen` measures it
+at 360/390/412pt. The tab summary line above the lists carries the probe row's guard for the
+same reason (`the_dns_summary_fits_a_phone`), and the overview's unavailable-core note goes
+through `controls::inline_note_with` rather than a hand-built row, so its geometry rides on
+`a_note_with_its_action_fits_a_phone` — the suite cannot boot a core-less desktop to reach the
+note itself.
+
+The log table's fixed lanes add up to some 800pt before the message column starts, so on a
+touch-width surface the row is two lines instead (`phone_log_row`): decision, host and exit
+above; time, chain and message below. The desktop's column-name header belongs to the table
+only and is not drawn on a phone, where each line carries its own words. The search row above
+the list wraps rather than laying 清空日志 off the card. The page header's title column and
+`controls::section_header`'s title carry `flex_1` with a zero floor, because their trailing
+chips are `flex_shrink_0` and the title is the half that must give way; the sync conflict
+panel's two actions and a subscription row's badge lane wrap for the same reason English asks
+more of a line than Chinese.
+
 Notices appear at the top of the window and centred across its whole width, including over the
 rail. Placement is asserted through the drawn frames (`a_notice_lands_top_centre`) because a
 text check cannot fail on position — the words are identical in any corner.

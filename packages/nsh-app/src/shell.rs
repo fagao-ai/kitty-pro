@@ -306,7 +306,13 @@ fn page_header(store: AppStore) -> impl IntoElement {
                 .py_4()
                 .pt_safe_area_plus(px(16.0))
                 .child(
+                    // The header's controls are `flex_shrink_0`, so the title column is the
+                    // half that must give way: without the zero floor a long state line —
+                    // English's "Core unavailable · Rule mode" — keeps its intrinsic width
+                    // and pushes the chip off a narrow window's right edge.
                     view()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .flex_col()
                         .gap_0p5()
                         .child(
