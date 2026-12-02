@@ -440,6 +440,11 @@ profile can carry an `et.net` DNS override pointing at a machine-local resolver 
 100.100.100.101) plus an `et.net` direct rule; inside the phone's tunnel neither can work, so the
 zone rules deliberately outrank them (2026-12-02: `hezz-m6.et.net` failed to resolve on the phone
 for exactly this reason).
+Android sends no DNS search domains, so a bare MagicDNS name (`hezz-m6`) arrives dotless: a
+`domain_regex: "^[^.]+$"` rule routes it to the outbound, which matches the peer hostname with or
+without the zone. A dotless name the overlay does not know is resolved by the system resolver and
+dialed on the physical network — an intranet short name must not disappear into the overlay — and a
+fakeip answer is refused rather than dialed, because under TUN it would loop back into the router.
 
 **A card is withheld when the platform can fill none of it.** 启动与终端 drew its heading above a
 login-item switch that `Autostart::is_supported` had already (correctly) refused to draw, because a

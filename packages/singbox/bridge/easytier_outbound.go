@@ -41,6 +41,10 @@ const (
 	easyTierDefaultStateDir = "easytier"
 )
 
+// sing-box's fakeip range (see build_dns_config in proxy-core). An address
+// inside it is a placeholder for a domain, never a real destination.
+var easyTierFakeIPv4 = netip.MustParsePrefix("198.18.0.0/15")
+
 type easyTierOutboundOptions struct {
 	option.DialerOptions
 	NetworkName    string   `json:"network_name"`
@@ -151,17 +155,22 @@ func (o *easyTierOutbound) DialContext(
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = o.Tag()
 	metadata.Destination = destination
-	instance, err := o.runningInstance(ctx)
-	if err != nil {
-		easyTierDebugLog("dial unavailable: " + err.Error())
-		return nil, err
-	}
-	address, err := o.resolveIPv4(ctx, destination)
+	address, fallback, err := o.resolveDialTarget(ctx, destination)
 	if err != nil {
 		easyTierDebugLog("resolve failed for " + destination.String() + ": " + err.Error())
 		return nil, err
 	}
 	networkName := N.NetworkName(network)
+	if fallback {
+		// A bare LAN name the overlay does not know: dial it on the
+		// physical network instead of swallowing it into the overlay.
+		return o.dialer.DialContext(ctx, networkName, M.ParseSocksaddr(address))
+	}
+	instance, err := o.runningInstance(ctx)
+	if err != nil {
+		easyTierDebugLog("dial unavailable: " + err.Error())
+		return nil, err
+	}
 	switch networkName {
 	case N.NetworkTCP:
 		o.logger.InfoContext(ctx, "outbound connection to ", destination)
@@ -381,7 +390,11 @@ func (o *easyTierOutbound) runningInstance(ctx context.Context) (*corehost.Insta
 	}
 }
 
-func (o *easyTierOutbound) resolveIPv4(ctx context.Context, destination M.Socksaddr) (string, error) {
+// resolveDialTarget maps a destination to a literal IPv4 endpoint. The
+// fallback flag marks a name the overlay does not know: it was answered by
+// the system resolver and must be dialed on the physical network, not
+// through the overlay.
+func (o *easyTierOutbound) resolveDialTarget(ctx context.Context, destination M.Socksaddr) (string, bool, error) {
 	host := strings.TrimSuffix(destination.Fqdn, ".")
 	if host == "" && destination.Addr.IsValid() {
 		host = destination.Addr.String()
@@ -389,25 +402,34 @@ func (o *easyTierOutbound) resolveIPv4(ctx context.Context, destination M.Socksa
 	if address, err := netip.ParseAddr(host); err == nil {
 		address = address.Unmap()
 		if !address.Is4() {
-			return "", errors.New("easytier: overlay supports IPv4 destinations only")
+			return "", false, errors.New("easytier: overlay supports IPv4 destinations only")
 		}
-		return net.JoinHostPort(address.String(), strconv.Itoa(int(destination.Port))), nil
+		return net.JoinHostPort(address.String(), strconv.Itoa(int(destination.Port))), false, nil
 	}
 	address, err := o.resolveOverlayHost(ctx, host)
 	if err == nil {
-		return net.JoinHostPort(address.String(), strconv.Itoa(int(destination.Port))), nil
+		return net.JoinHostPort(address.String(), strconv.Itoa(int(destination.Port))), false, nil
 	}
 	if easyTierIsMagicDNS(host, o.zone()) {
-		return "", err
+		return "", false, err
 	}
 	addresses, lookupErr := net.DefaultResolver.LookupIP(ctx, "ip4", host)
 	if lookupErr != nil {
-		return "", fmt.Errorf("easytier: resolve %q: %w", host, lookupErr)
+		return "", false, fmt.Errorf("easytier: resolve %q: %w", host, lookupErr)
 	}
 	if len(addresses) == 0 {
-		return "", fmt.Errorf("easytier: resolve %q: no IPv4 address", host)
+		return "", false, fmt.Errorf("easytier: resolve %q: no IPv4 address", host)
 	}
-	return net.JoinHostPort(addresses[0].String(), strconv.Itoa(int(destination.Port))), nil
+	// Under TUN the system resolver is sing-box's own fakeip DNS. Dialing a
+	// fake address would re-enter the router with the same domain and loop,
+	// so a fake answer means the name exists nowhere we can reach.
+	for _, address := range addresses {
+		bytes := address.To4()
+		if bytes != nil && easyTierFakeIPv4.Contains(netip.AddrFrom4([4]byte(bytes))) {
+			return "", false, fmt.Errorf("easytier: resolve %q returned a fakeip address", host)
+		}
+	}
+	return net.JoinHostPort(addresses[0].String(), strconv.Itoa(int(destination.Port))), true, nil
 }
 
 func (o *easyTierOutbound) resolveOverlayHost(ctx context.Context, host string) (netip.Addr, error) {
@@ -657,9 +679,21 @@ func (c *easyTierPacketConn) WriteTo(buffer []byte, address net.Addr) (int, erro
 		return 0, err
 	}
 	destination := M.ParseSocksaddrHostPort(host, port)
-	resolved, err := c.outbound.resolveIPv4(context.Background(), destination)
+	resolved, fallback, err := c.outbound.resolveDialTarget(context.Background(), destination)
 	if err != nil {
 		return 0, err
+	}
+	if fallback {
+		connection, dialErr := c.outbound.dialer.DialContext(
+			context.Background(),
+			N.NetworkUDP,
+			M.ParseSocksaddr(resolved),
+		)
+		if dialErr != nil {
+			return 0, dialErr
+		}
+		defer connection.Close()
+		return connection.Write(buffer)
 	}
 	target, err := net.ResolveUDPAddr("udp4", resolved)
 	if err != nil {

@@ -141,6 +141,16 @@ pub fn build_singbox_config(request: &ConnectionRequest, options: &SingBoxOption
             "action": "route",
             "outbound": EASY_TIER_OUTBOUND,
         }));
+        // Bare hostnames ("hezz-m6") are the overlay's short form of
+        // MagicDNS. Android has no search domains, so the short name is all
+        // the client ever sends. The outbound resolves it against the peer
+        // list and falls back to a direct dial for LAN short names, so an
+        // intranet host is not swallowed by the overlay.
+        rules.push(json!({
+            "domain_regex": ["^[^.]+$"],
+            "action": "route",
+            "outbound": EASY_TIER_OUTBOUND,
+        }));
     }
     for (index, rule) in numbered_dns_overrides(&request.dns_overrides) {
         // The field is the kind's own — `domain`, `domain_suffix` or `domain_keyword` — so the
@@ -1905,6 +1915,49 @@ http://192.0.2.10:8081#Duplicate",
         assert_eq!(dns_rules[0]["domain_suffix"], json!(["et.net"]));
         assert_eq!(dns_rules[0]["server"], "dns-fakeip");
         assert_eq!(dns_rules[0]["strategy"], "ipv4_only");
+    }
+
+    /// Android sends no search domains, so a MagicDNS short name arrives
+    /// bare ("hezz-m6"). A dotless-domain rule must hand it to the outbound
+    /// ahead of the private-IP and final rules; the outbound falls back to
+    /// a direct dial when the overlay does not know the name.
+    #[test]
+    fn easy_tier_routes_bare_hostnames() {
+        let nodes = parse_subscription("socks5://127.0.0.1:1080#Local").nodes;
+        let request = ConnectionRequest {
+            selected_tag: nodes[0].tag.clone(),
+            nodes,
+            proxy_server_nameservers: Vec::new(),
+            mode: TunnelMode::Rule,
+            tun: true,
+            allow_lan: false,
+            custom_rules: Vec::new(),
+            dns_overrides: Vec::new(),
+            config_script: None,
+            group_selections: HashMap::new(),
+            easy_tier: crate::EasyTierSettings {
+                enabled: true,
+                network_name: "office".into(),
+                network_secret: "secret".into(),
+                hostname: "phone".into(),
+                ipv4: String::new(),
+                peers: vec!["wss://tier.example.com/".into()],
+                routes: Vec::new(),
+            },
+        };
+
+        let config = build_singbox_config(&request, &SingBoxOptions::default());
+        let rules = config["route"]["rules"].as_array().unwrap();
+        let short_name = rules
+            .iter()
+            .position(|rule| rule["domain_regex"] == json!(["^[^.]+$"]))
+            .expect("bare-hostname rule should exist");
+        assert_eq!(rules[short_name]["outbound"], EASY_TIER_OUTBOUND);
+        let private_direct = rules
+            .iter()
+            .position(|rule| rule["ip_is_private"] == true)
+            .unwrap();
+        assert!(short_name < private_direct);
     }
 
     #[test]
