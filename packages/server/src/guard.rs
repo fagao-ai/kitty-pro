@@ -205,12 +205,18 @@ fn log_control_rejection(request: &Request<Body>, session: &ControlSession) {
         Some(_) => "present-but-wrong-token",
         None => "missing",
     };
+    let site = request
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(header_text)
+        .unwrap_or("(none)");
     eprintln!(
-        "[kitty-pro] 403 reject path={} method={} host={} origin={} cookie={} lan_mode={} allowed_hosts={:?}",
+        "[kitty-pro] 403 reject path={} method={} host={} origin={} site={} cookie={} lan_mode={} allowed_hosts={:?}",
         request.uri().path(),
         request.method(),
         host,
         origin,
+        site,
         cookie_state,
         session.lan_mode,
         session.allowed_hosts,
@@ -222,7 +228,10 @@ fn log_control_rejection(request: &Request<Body>, session: &ControlSession) {
 /// 1. Host 必须存在、命中 host_allowed，且带正确会话 cookie；
 /// 2. Sec-Fetch-Site 若存在且不是 same-origin/none，直接拒绝（跨站/同站跨源）；
 /// 3. Origin 若存在，必须与 Host 严格同源（或命中 dev server 回环别名）；
-/// 4. 两个头都不存在时（curl/旧客户端/非浏览器 fetch）仅放行纯 loopback 访问。
+/// 4. 两个头都不存在时（curl/旧客户端/剥头的浏览器或代理）：会话 cookie 已在
+///    第 1 步按常数时间比较通过，而它只能由本站 Set-Cookie 颁发（HttpOnly +
+///    SameSite=Strict），持有即证明请求方加载过本站页面，故放行。跨站读取
+///    依然被第 2 步的 cross-site 与 CORS（无 ACAO 头）双重挡住。
 #[cfg(not(target_arch = "wasm32"))]
 fn valid_control_request(request: &Request<Body>, session: &ControlSession) -> bool {
     let headers = request.headers();
@@ -247,8 +256,10 @@ fn valid_control_request(request: &Request<Body>, session: &ControlSession) -> b
     }
 
     if sec_fetch_site.is_none() {
-        // 旧客户端 / curl / 非浏览器 fetch：没有任何来源元数据，只信纯本机访问。
-        return parse_loopback_authority(host).is_some();
+        // vivo 浏览器等会剥掉 Origin/Sec-Fetch-* 的同页 fetch（2026-12-02 真机
+        // 复现：cookie=token-valid、origin/site 均缺失，整个控制面 403）。
+        // 有效会话 cookie 本身就是本站颁发的凭据，此处放行不放宽跨站边界。
+        return true;
     }
 
     // 同域 fetch 通常带 Sec-Fetch-Site: same-origin 而不带 Origin，放行正常 UI。
@@ -527,22 +538,26 @@ mod tests {
     }
 
     #[test]
-    fn requests_without_fetch_metadata_only_allow_loopback() {
+    fn requests_without_fetch_metadata_lean_on_the_session_cookie() {
         let session = ControlSession {
             token: "secret".to_string(),
             dev_server_authority: None,
             lan_mode: true,
             allowed_hosts: vec!["allowed.example".to_string()],
         };
-        // 规则 4：Origin 与 Sec-Fetch-Site 都不存在（curl/旧客户端），纯本机
-        // loopback 访问放行。
+        // 规则 4：Origin 与 Sec-Fetch-Site 都不存在（curl/旧客户端/剥头的
+        // 浏览器），有效会话 cookie 即凭据，loopback 与白名单主机都放行。
         assert!(valid_control_request(
             &request_with_site(Method::POST, "127.0.0.1:8080", None, None, "secret"),
             &session
         ));
-        // 非 loopback 主机名即便命中白名单，没有任何来源元数据也必须拒绝。
-        assert!(!valid_control_request(
+        assert!(valid_control_request(
             &request_with_site(Method::POST, "allowed.example:8080", None, None, "secret"),
+            &session
+        ));
+        // cookie 不对，无论有无元数据都拒绝。
+        assert!(!valid_control_request(
+            &request_with_site(Method::POST, "allowed.example:8080", None, None, "wrong"),
             &session
         ));
     }
