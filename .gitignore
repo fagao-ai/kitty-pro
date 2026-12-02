@@ -19,3 +19,5 @@
 packages/*/target/
 # `go build ./...` 在 bridge 目录里落下的宿主二进制。
 packages/singbox/bridge/singbox-bridge
+# vendored EasyTier 的 cargo 产物；提交的是 native/prebuilt/ 里的精简 .a。
+packages/singbox/bridge/native/third_party/easytier/target/

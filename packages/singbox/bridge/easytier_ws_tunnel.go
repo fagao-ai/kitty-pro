@@ -1,3 +1,5 @@
+//go:build !easytier_native
+
 package main
 
 import (

@@ -420,14 +420,20 @@ exists.
 EasyTier starts its own it revokes Kitty's, which is the reported "EasyTier 一开，Kitty 就不工作".
 FlClash avoids the same collision by keeping one tunnel and carrying EasyTier inside its core. This
 crate follows that model: the Settings card writes an `easytier` outbound into the config, and the
-Go bridge runs the upstream EasyTier core through `easytier-go`/wazero. The bridge gives it a
+Go bridge runs the upstream EasyTier core. On Android that is EasyTier's native Rust core through
+`easytier-ffi` (vendored under `packages/singbox/bridge/native`, build tag `easytier_native`): full
+connectivity mode, wildcard TCP/UDP listeners, STUN and hole punching — the phone reaches LAN peers
+directly and accepts inbound peer connections, which the wasm guest cannot do. The VPN process is
+already excluded from its own tunnel (`addDisallowedApplication`), so the native core's sockets stay
+on the physical network without a protect callback. Desktop builds still run the wasm guest through
+`easytier-go`/wazero. The bridge gives it a
 private state directory beside `profile.json` (not Android's unreliable `UserCacheDir`), sends its
 control sockets through sing-box's dialer, and disables EasyTier's own TUN with
-`no_tun = true`. `wss://` peers ride a host-owned WebSocket tunnel: the published `easytier-go`
+`no_tun = true`. On the wasm engine, `wss://` peers ride a host-owned WebSocket tunnel: the published `easytier-go`
 cannot open them (its core lacks the host-tunnel ABI), so the bridge vendors a fork under
 `packages/singbox/bridge/third_party/easytier-go` with a core rebuilt for
 `wasm-host-tunnel-outbound` and the tunnel imports implemented in Go; the TCP hop still goes
-through sing-box's dialer. Overlay CIDRs and sniffed `*.et.net` names route to the outbound before the
+through sing-box's dialer. The native core opens `wss://` itself. Overlay CIDRs and sniffed `*.et.net` names route to the outbound before the
 private-IP direct rule, so `10.144.x.x` does not disappear into "local network". A proxy node whose
 server is an overlay IP or a `*.et.net` name is given `detour: easyTier`, so a company SOCKS5 on
 the overlay can be the exit without its own address being dialed over the physical network. Nodes

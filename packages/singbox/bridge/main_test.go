@@ -87,7 +87,7 @@ func TestCheckConfigAcceptsEasyTierOutbound(t *testing.T) {
 	}
 }
 
-func TestEasyTierTOMLKeepsOnlyExplicitPeersAndNoListener(t *testing.T) {
+func TestEasyTierTOMLKeepsOnlyExplicitPeersAndEngineListeners(t *testing.T) {
 	outbound := &easyTierOutbound{
 		opts: easyTierOutboundOptions{
 			NetworkName:   "office",
@@ -99,7 +99,7 @@ func TestEasyTierTOMLKeepsOnlyExplicitPeersAndNoListener(t *testing.T) {
 	rendered := outbound.renderTOML()
 	for _, expected := range []string{
 		`ipv4 = "10.144.0.10/24"`,
-		`listeners = []`,
+		strings.TrimSpace(easyTierListenersTOML),
 		`no_tun = true`,
 		`bind_device = false`,
 		`network_name = "office"`,

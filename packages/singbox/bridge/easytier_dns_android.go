@@ -1,4 +1,4 @@
-//go:build android
+//go:build android && !easytier_native
 
 package main
 

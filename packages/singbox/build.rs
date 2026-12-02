@@ -14,6 +14,11 @@ fn main() {
     println!("cargo:rerun-if-changed=bridge/easytier_debug_other.go");
     println!("cargo:rerun-if-changed=bridge/easytier_dns_android.go");
     println!("cargo:rerun-if-changed=bridge/easytier_dns_other.go");
+    println!("cargo:rerun-if-changed=bridge/easytier_common.go");
+    println!("cargo:rerun-if-changed=bridge/easytier_native.go");
+    println!("cargo:rerun-if-changed=bridge/easytier_native.h");
+    println!("cargo:rerun-if-changed=bridge/easytier_native_log.go");
+    println!("cargo:rerun-if-changed=bridge/easytier_native_outbound.go");
     println!("cargo:rerun-if-changed=bridge/easytier_outbound.go");
     println!("cargo:rerun-if-changed=bridge/easytier_platform.go");
     println!("cargo:rerun-if-changed=bridge/easytier_ws_tunnel.go");
@@ -106,6 +111,33 @@ fn main() {
         if target_arch == "arm" {
             command.env("GOARM", "7");
         }
+        // Android carries the native EasyTier core (P2P, listeners, real
+        // sockets); the wasm guest stays the default everywhere else until
+        // it is retired. The static library is prebuilt per ABI by
+        // scripts/build-easytier-native.sh and committed under
+        // bridge/native/prebuilt so APK builds need no extra toolchain.
+        let abi = match target_arch.as_str() {
+            "aarch64" => "arm64-v8a",
+            "arm" => "armeabi-v7a",
+            other => panic!(
+                "native EasyTier has no prebuilt library for {other}; \
+                            build it with scripts/build-easytier-native.sh"
+            ),
+        };
+        let easytier_dir = bridge_dir.join("native").join("prebuilt").join(abi);
+        let easytier_lib = easytier_dir.join("libkitty_easytier_ffi.a");
+        if !easytier_lib.is_file() {
+            panic!(
+                "missing {} — run scripts/build-easytier-native.sh {abi}",
+                easytier_lib.display()
+            );
+        }
+        println!("cargo:rerun-if-changed={}", easytier_lib.display());
+        let mut ldflags = format!("-L{}", easytier_dir.display());
+        if let Some(existing) = env::var_os("CGO_LDFLAGS") {
+            ldflags = format!("{} {}", existing.to_string_lossy(), ldflags);
+        }
+        command.env("CGO_LDFLAGS", ldflags);
     }
 
     // Which proxy to reach the Go module mirror is a developer/network concern,
@@ -131,13 +163,21 @@ fn main() {
     } else {
         "c-archive"
     };
+    let mut go_tags =
+        "with_dhcp,with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,badlinkname,tfogo_checklinkname0"
+            .to_string();
+    if target_os == "android" {
+        go_tags.push_str(",easytier_native");
+    }
     let status = command
         .args([
             "build",
             "-buildmode",
             build_mode,
             "-tags",
-            "with_dhcp,with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,badlinkname,tfogo_checklinkname0",
+        ])
+        .arg(&go_tags)
+        .args([
             "-ldflags",
             // `-s -w` drop the symbol table and the DWARF, on every target. On
             // the arm64 Android library those sections were 16,710,716 of the

@@ -54,19 +54,29 @@ EasyTier inside the embedded core as a sing-box `easytier` outbound.
 
 - The outbound accepts an IPv4 overlay address or `dhcp = true`, the network
   name and secret, a hostname, and one or more peers.
+- **Android runs EasyTier's native Rust core** (`easytier-ffi`, vendored
+  under `packages/singbox/bridge/native`), not the wasm guest: full
+  connectivity mode with wildcard TCP/UDP listeners, STUN and hole punching,
+  so peers on the same LAN connect directly (P2P) and can dial in. The
+  prebuilt static libraries live in `native/prebuilt/<abi>/`;
+  `scripts/build-easytier-native.sh` rebuilds them. Desktop builds keep the
+  wasm engine below until it is retired.
 - Only the configured overlay CIDRs are routed into EasyTier; everything else
   still follows the normal proxy rules. An empty route list uses the network
   prefix of the configured IPv4 address.
 - Literal peer IPs are excluded from the TUN routes, so the control connection
   cannot loop back into Kitty's own tunnel. EasyTier's TCP and UDP control
   sockets and its hostname DNS queries all use sing-box's dialer for the same
-  reason.
-- `ws://` and `wss://` peers work through a host-owned WebSocket tunnel. The
+  reason. (The native core opens its own sockets; the VPN process is excluded
+  from its own tunnel with `addDisallowedApplication`, which keeps them on
+  the physical network too.)
+- On the wasm engine, `ws://` and `wss://` peers work through a host-owned WebSocket tunnel. The
   published `easytier-go` module cannot reach them — its embedded core is
   built without the host-tunnel ABI — so the bridge vendors a fork under
   `packages/singbox/bridge/third_party/easytier-go` that rebuilds the core
   with `wasm-host-tunnel-outbound` and implements the six tunnel imports.
-  See `KITTY_FORK.md` there for the exact provenance and rebuild recipe.
+  See `KITTY_FORK.md` there for the exact provenance and rebuild recipe. The
+  native core speaks `wss://` itself.
 - A proxy node whose own server is a literal IP inside those CIDRs, or a
   `*.et.net` name, gets `detour: easyTier`. That is what lets a company SOCKS5
   at an overlay address be the exit while EasyTier supplies the path to it;
@@ -80,6 +90,8 @@ EasyTier inside the embedded core as a sing-box `easytier` outbound.
 The `easytier-go` dependency and the embedded EasyTier WebAssembly module are
 LGPL-3.0; the module adds roughly 6 MB to the binary. Release notices and the
 distribution's license inventory must carry that dependency before shipping.
+The vendored native EasyTier workspace is LGPL-3.0 as well and adds roughly
+20 MB per Android ABI; the same inventory duty applies.
 
 ### IPv6 behavior
 

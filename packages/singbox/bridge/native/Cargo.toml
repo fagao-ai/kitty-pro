@@ -1,0 +1,27 @@
+# Static shim over easytier-ffi: keeps the facade's C symbols in the archive
+# and bridges Android's VpnService.protect / logcat into the Rust core.
+# scripts/build-easytier-native.sh cross-compiles this crate per ABI.
+[package]
+name = "kitty-easytier-ffi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+workspace = "third_party/easytier"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+easytier-ffi = { path = "third_party/easytier/easytier-contrib/easytier-ffi", default-features = false, features = ["c-abi", "ffi-dataplane"] }
+easytier = { path = "third_party/easytier/easytier", default-features = false, features = ["websocket", "smoltcp", "socks5", "magic-dns", "management", "tcp-hole-punch", "endpoint-discovery", "zstd", "icmp-proxy", "tracing-log", "ffi-dataplane"] }
+async-trait = "0.1"
+tokio = { version = "1", features = ["sync", "rt"] }
+log = "0.4"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
+# The vendored tree is this crate's workspace root: its members share the
+# upstream workspace.dependencies pins, and the shim joins as "../..".
