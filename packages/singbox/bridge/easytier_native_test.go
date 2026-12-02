@@ -35,12 +35,13 @@ func TestEasyTierNativeOverlayRoundTrip(t *testing.T) {
 		t.Fatalf("test config must use instance_name = %q", easyTierInstanceName)
 	}
 
-	// Two starts in a row prove the reload path: the second must replace
-	// the first instance instead of failing on a duplicate name.
 	if err := easyTierNative.start(string(config)); err != nil {
 		t.Fatalf("start native core: %v", err)
 	}
 	defer easyTierNative.stop()
+	// Two starts in a row prove the reload path: the second must replace
+	// the first instance instead of failing on a duplicate name or racing
+	// the old instance's asynchronous removal hook.
 	if err := easyTierNative.start(string(config)); err != nil {
 		t.Fatalf("restart native core: %v", err)
 	}
@@ -48,6 +49,10 @@ func TestEasyTierNativeOverlayRoundTrip(t *testing.T) {
 	host := overlayTestHost(t, targetURL)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	if os.Getenv("KITTY_EASYTIER_TEST_SETTLE") != "" {
+		settle, _ := time.ParseDuration(os.Getenv("KITTY_EASYTIER_TEST_SETTLE"))
+		time.Sleep(settle)
+	}
 	address, err := waitForOverlayHost(ctx, host)
 	if err != nil {
 		t.Fatalf("resolve overlay host %q: %v", host, err)
@@ -80,6 +85,10 @@ func TestEasyTierNativeOverlayRoundTrip(t *testing.T) {
 	}
 
 	logOverlayRoutes(t)
+	info, _ := easyTierNative.runningInfo()
+	if info != nil {
+		t.Logf("my hostname=%q ipv4=%s", info.MyNodeInfo.Hostname, easyTierIPv4FromUint32(info.MyNodeInfo.VirtualIPv4.Address.Addr))
+	}
 
 	// A read deadline must surface as a timeout, not hang: the test server
 	// answers once per connection, so a second read parks until deadline.
@@ -128,6 +137,9 @@ func overlayTestPort(t *testing.T, targetURL string) string {
 }
 
 func waitForOverlayHost(ctx context.Context, host string) (netip.Addr, error) {
+	if address, err := netip.ParseAddr(host); err == nil {
+		return address, nil
+	}
 	engine := &easyTierNativeEngine{}
 	for {
 		address, err := engine.overlayHost(ctx, host, easyTierDefaultZone)

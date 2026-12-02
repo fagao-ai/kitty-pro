@@ -17,6 +17,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -83,6 +84,15 @@ func (c *easyTierNativeCore) start(toml string) error {
 	if C.run_network_instance(config) != 0 {
 		return easyTierNativeError("run instance")
 	}
+	// run_network_instance returns before the core's asynchronous start
+	// finishes: the instance is listed immediately, but its data-plane
+	// runtime only accepts operations once start_components has run, and
+	// session_open succeeds against a still-starting instance. Wait for
+	// the running info (virtual IPv4 assigned) before opening the session.
+	if err := c.waitRunningLocked(); err != nil {
+		c.deleteInstanceLocked()
+		return err
+	}
 	name := C.CString(easyTierInstanceName)
 	defer C.free(unsafe.Pointer(name))
 	var session C.uint64_t
@@ -98,6 +108,29 @@ func (c *easyTierNativeCore) start(toml string) error {
 	go c.pump(sessionHandle, done)
 	easyTierDebugLog("native instance running")
 	return nil
+}
+
+// waitRunningLocked polls until the instance reports its overlay IPv4.
+// A start that fails (port conflict, cancelled) never reports one; the
+// caller then deletes the half-started instance and the outbound's retry
+// loop takes over.
+func (c *easyTierNativeCore) waitRunningLocked() error {
+	deadline := time.Now().Add(30 * time.Second)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		info, err := c.runningInfo()
+		if err == nil && info.MyNodeInfo.VirtualIPv4.Address.Addr != 0 {
+			return nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if lastErr != nil {
+		return fmt.Errorf("easytier: instance did not start: %w", lastErr)
+	}
+	return errors.New("easytier: instance did not start within 30s")
 }
 
 // The core's tracing output reaches the same debug channel as the wasm
@@ -146,6 +179,30 @@ func (c *easyTierNativeCore) deleteInstanceLocked() {
 	name := C.CString(easyTierInstanceName)
 	defer C.free(unsafe.Pointer(name))
 	C.delete_network_instance(&name, 1)
+	c.waitInstanceGoneLocked()
+}
+
+// delete_network_instance returns before the core's asynchronous removal
+// hook runs, and that hook closes data-plane sessions by instance id. A
+// reload that reuses the instance id (renderTOML keeps it stable) would
+// otherwise open the replacement session just in time for the old hook to
+// close it. Wait until the manager really lists no instance before any
+// caller can run a new one.
+func (c *easyTierNativeCore) waitInstanceGoneLocked() {
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var infos [4]C.KittyEasyTierKV
+		count := C.list_instance(&infos[0], 4)
+		if count <= 0 {
+			return
+		}
+		for index := 0; index < int(count) && index < 4; index++ {
+			C.free_string(infos[index].key)
+			C.free_string(infos[index].value)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	easyTierDebugLog("instance removal did not settle within 5s")
 }
 
 func (c *easyTierNativeCore) stop() {
@@ -280,30 +337,49 @@ func (c *easyTierNativeCore) dialTCP(ctx context.Context, address string) (net.C
 	if err != nil {
 		return nil, err
 	}
-	timeout := easyTierNativeConnectTimeout
-	if deadline, ok := ctx.Deadline(); ok {
-		if remaining := time.Until(deadline); remaining > 0 {
-			timeout = remaining
-		}
+	// Right after start (or a reload) the instance can be listed with an
+	// overlay IPv4 while its data-plane runtime is still coming up, and a
+	// submit then fails with InstanceStopped/PathNotReady. Those are the
+	// core saying "not yet", not "this destination is unreachable" — retry
+	// briefly instead of surfacing them as connection failures.
+	deadline := time.Now().Add(easyTierNativeConnectTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
 	}
-	// The connect timeout runs core-side, so a plain wait never needs the
-	// cancel path (and its orphaned-result race). Only a caller that can
-	// actually cancel gets its context forwarded to await.
 	var operation C.uint64_t
-	if C.data_plane_tcp_connect_submit(
-		C.uint64_t(session), peer, C.uint64_t(timeout.Milliseconds()), &operation,
-	) != 0 {
-		return nil, easyTierNativeError("tcp connect submit")
-	}
-	if _, err := c.await(ctx, session, uint64(operation)); err != nil {
-		return nil, err
-	}
 	var stream C.uint64_t
 	var local, remote C.KittyEasyTierAddr
-	if C.data_plane_tcp_connect_result_take(
-		C.uint64_t(session), operation, &stream, &local, &remote,
-	) != 0 {
-		return nil, easyTierNativeError("tcp connect take")
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, fmt.Errorf("easytier: tcp connect to %s timed out", address)
+		}
+		if C.data_plane_tcp_connect_submit(
+			C.uint64_t(session), peer, C.uint64_t(remaining.Milliseconds()), &operation,
+		) != 0 {
+			if easyTierNativeNotReady() && time.Now().Before(deadline) {
+				time.Sleep(200 * time.Millisecond)
+				continue
+			}
+			return nil, easyTierNativeError("tcp connect submit")
+		}
+		completion, err := c.await(ctx, session, uint64(operation))
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			if easyTierCompletionNotReady(completion) && time.Now().Before(deadline) {
+				time.Sleep(200 * time.Millisecond)
+				continue
+			}
+			return nil, err
+		}
+		if C.data_plane_tcp_connect_result_take(
+			C.uint64_t(session), operation, &stream, &local, &remote,
+		) != 0 {
+			return nil, easyTierNativeError("tcp connect take")
+		}
+		break
 	}
 	return &easyTierNativeConn{
 		core:    c,
@@ -315,6 +391,30 @@ func (c *easyTierNativeCore) dialTCP(ctx context.Context, address string) (net.C
 }
 
 const easyTierNativeConnectTimeout = 10 * time.Second
+
+// DataPlaneErrorKind values that mean "the core is not ready yet" rather
+// than a real connection failure (easytier-ffi data_plane ABI).
+// NoOverlayRoute included: right after (re)start the route table lags the
+// peer connections, so a known destination can briefly look unroutable.
+const (
+	easyTierStatusNoOverlayRoute = 5
+	easyTierStatusPathNotReady   = 6
+)
+
+func easyTierCompletionNotReady(completion easyTierCompletion) bool {
+	return completion.status == easyTierStatusInstanceStopped ||
+		completion.status == easyTierStatusPathNotReady ||
+		completion.status == easyTierStatusNoOverlayRoute
+}
+
+func easyTierNativeNotReady() bool {
+	message := easyTierNativeLastError()
+	return strings.Contains(message, "not running") ||
+		strings.Contains(message, "not ready") ||
+		strings.Contains(message, "session is closed") ||
+		strings.Contains(message, "no longer available") ||
+		strings.Contains(message, "stopped while acquiring")
+}
 
 // easyTierNativeConn adapts one overlay TCP stream to net.Conn. Reads and
 // writes are one outstanding operation per direction, which is exactly what
