@@ -127,6 +127,21 @@ pub fn build_singbox_config(request: &ConnectionRequest, options: &SingBoxOption
         TunnelMode::Rule | TunnelMode::Global => "proxy",
     };
     let mut rules = vec![json!({ "port": 53, "action": "hijack-dns" })];
+    let easy_tier_active = request.easy_tier.is_active();
+    if easy_tier_active {
+        // MagicDNS names only exist inside the overlay. The DNS rules reject
+        // or fakeip the zone so the client connects by domain and this rule
+        // delivers it to the outbound, which resolves the hostname from the
+        // peer list. It must stay ahead of the overrides and every direct
+        // rule: a profile carried over from a desktop setup can contain a
+        // direct rule (or a resolve override pointing at a machine-local
+        // resolver) for the zone, and either would steal the traffic.
+        rules.push(json!({
+            "domain_suffix": [EASY_TIER_DNS_ZONE],
+            "action": "route",
+            "outbound": EASY_TIER_OUTBOUND,
+        }));
+    }
     for (index, rule) in numbered_dns_overrides(&request.dns_overrides) {
         // The field is the kind's own — `domain`, `domain_suffix` or `domain_keyword` — so the
         // rule means on the road what the screen said it means. Hardcoding `domain_suffix` here
@@ -147,7 +162,6 @@ pub fn build_singbox_config(request: &ConnectionRequest, options: &SingBoxOption
             "outbound": "direct",
         }));
     }
-    let easy_tier_active = request.easy_tier.is_active();
     if easy_tier_active {
         // Sniff before the overlay rule: a MagicDNS destination is a domain
         // until the protocol header is read, and a domain rule cannot match
@@ -162,11 +176,6 @@ pub fn build_singbox_config(request: &ConnectionRequest, options: &SingBoxOption
                 "outbound": EASY_TIER_OUTBOUND,
             }));
         }
-        rules.push(json!({
-            "domain_suffix": [EASY_TIER_DNS_ZONE],
-            "action": "route",
-            "outbound": EASY_TIER_OUTBOUND,
-        }));
     }
     if request.mode == TunnelMode::Rule {
         if !easy_tier_active {
@@ -280,6 +289,15 @@ fn build_dns_config(request: &ConnectionRequest) -> (Value, bool) {
         "tag": "dns-direct",
     })];
     let mut rules = Vec::new();
+    let easy_tier_active = request.easy_tier.is_active();
+    if easy_tier_active && request.mode == TunnelMode::Direct {
+        // No public resolver knows the overlay zone; fail fast instead of
+        // letting every MagicDNS lookup wait out an upstream timeout.
+        rules.push(json!({
+            "domain_suffix": [EASY_TIER_DNS_ZONE],
+            "action": "reject",
+        }));
+    }
     for (index, rule) in numbered_dns_overrides(&request.dns_overrides) {
         let tag = format!("dns-override-{index}");
         servers.push(dns_override_server(rule, &tag));
@@ -372,11 +390,39 @@ fn build_dns_config(request: &ConnectionRequest) -> (Value, bool) {
             "inet4_range": "198.18.0.0/15",
             "inet6_range": "fc00::/18",
         }));
+        if easy_tier_active {
+            // The zone rule goes first, ahead of user overrides: a profile
+            // synced from a desktop can point et.net at a resolver (e.g. a
+            // Tailscale address) that only exists on that machine. Inside
+            // the tunnel the EasyTier outbound owns the zone and resolves
+            // it from the peer list, so the query must land on fakeip and
+            // the connection must travel by domain. IPv4 only: the overlay
+            // has no IPv6 addressing.
+            rules.insert(
+                0,
+                json!({
+                    "domain_suffix": [EASY_TIER_DNS_ZONE],
+                    "action": "route",
+                    "server": "dns-fakeip",
+                    "strategy": "ipv4_only",
+                }),
+            );
+        }
         rules.push(json!({
             "query_type": ["A", "AAAA"],
             "action": "route",
             "server": "dns-fakeip",
         }));
+    } else if easy_tier_active {
+        // Without fakeip the client must hand the domain to the proxy
+        // untouched; a resolved public answer could never be right.
+        rules.insert(
+            0,
+            json!({
+                "domain_suffix": [EASY_TIER_DNS_ZONE],
+                "action": "reject",
+            }),
+        );
     }
 
     let mut dns = json!({
@@ -1796,6 +1842,71 @@ http://192.0.2.10:8081#Duplicate",
         assert_eq!(groups[1].selected, "node-a");
     }
 
+    /// A profile copied from a desktop carries its own et.net plumbing: a DNS
+    /// override pointing at a machine-local resolver and a direct route rule
+    /// for the zone. Inside the phone's tunnel neither can work; the EasyTier
+    /// outbound must own the zone regardless of what the profile says.
+    #[test]
+    fn easy_tier_zone_survives_desktop_overrides() {
+        let nodes = parse_subscription("socks5://127.0.0.1:1080#Local").nodes;
+        let request = ConnectionRequest {
+            selected_tag: nodes[0].tag.clone(),
+            nodes,
+            proxy_server_nameservers: Vec::new(),
+            mode: TunnelMode::Rule,
+            tun: true,
+            allow_lan: false,
+            custom_rules: vec![CustomRule {
+                id: 1,
+                enabled: true,
+                match_type: CustomRuleMatch::DomainSuffix,
+                value: "et.net".to_string(),
+                action: CustomRuleAction::Direct,
+            }],
+            dns_overrides: vec![DnsOverride {
+                id: 1,
+                match_type: CustomRuleMatch::DomainSuffix,
+                enabled: true,
+                domain_suffix: "et.net".to_string(),
+                server: "100.100.100.101".to_string(),
+            }],
+            config_script: None,
+            group_selections: HashMap::new(),
+            easy_tier: crate::EasyTierSettings {
+                enabled: true,
+                network_name: "office".into(),
+                network_secret: "secret".into(),
+                hostname: "phone".into(),
+                ipv4: String::new(),
+                peers: vec!["wss://tier.example.com/".into()],
+                routes: Vec::new(),
+            },
+        };
+
+        let config = build_singbox_config(&request, &SingBoxOptions::default());
+
+        let route_rules = config["route"]["rules"].as_array().unwrap();
+        assert_eq!(route_rules[1]["domain_suffix"], json!(["et.net"]));
+        assert_eq!(route_rules[1]["outbound"], EASY_TIER_OUTBOUND);
+        let zone_route = route_rules
+            .iter()
+            .position(|rule| rule["domain_suffix"] == json!(["et.net"]))
+            .unwrap();
+        let override_resolve = route_rules
+            .iter()
+            .position(|rule| rule["action"] == "resolve")
+            .unwrap();
+        assert!(
+            zone_route < override_resolve,
+            "the zone must beat the override"
+        );
+
+        let dns_rules = config["dns"]["rules"].as_array().unwrap();
+        assert_eq!(dns_rules[0]["domain_suffix"], json!(["et.net"]));
+        assert_eq!(dns_rules[0]["server"], "dns-fakeip");
+        assert_eq!(dns_rules[0]["strategy"], "ipv4_only");
+    }
+
     #[test]
     fn easy_tier_overlay_routes_win_over_private_direct() {
         let nodes = parse_subscription("socks5://127.0.0.1:1080#Local").nodes;
@@ -1854,8 +1965,8 @@ http://192.0.2.10:8081#Duplicate",
         assert_eq!(rules[easy_tier]["ip_cidr"], json!(["10.144.0.0/24"]));
         assert_eq!(rules[easy_tier_dns]["domain_suffix"], json!(["et.net"]));
         assert!(
-            sniff < easy_tier && easy_tier < easy_tier_dns && easy_tier_dns < private_direct,
-            "sniff, the overlay CIDR and MagicDNS must all precede private direct"
+            easy_tier_dns < sniff && sniff < easy_tier && easy_tier < private_direct,
+            "MagicDNS must precede sniff, and sniff and the overlay CIDR must precede private direct"
         );
         assert_eq!(
             rules

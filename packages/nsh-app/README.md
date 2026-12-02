@@ -433,6 +433,13 @@ server is an overlay IP or a `*.et.net` name is given `detour: easyTier`, so a c
 the overlay can be the exit without its own address being dialed over the physical network. Nodes
 outside the overlay keep their normal path. The overlay data plane is IPv4-only, and the settings —
 including the network secret — are deliberately device-local and absent from `SyncSnapshot`.
+MagicDNS is host-resolved, not the upstream in-core DNS server: the `et.net` route rule sits ahead
+of every override and direct rule, and the DNS rules send the zone to fakeip (or reject it without
+fakeip) so the name reaches the outbound intact and is answered from the peer list. A desktop
+profile can carry an `et.net` DNS override pointing at a machine-local resolver (e.g. Tailscale's
+100.100.100.101) plus an `et.net` direct rule; inside the phone's tunnel neither can work, so the
+zone rules deliberately outrank them (2026-12-02: `hezz-m6.et.net` failed to resolve on the phone
+for exactly this reason).
 
 **A card is withheld when the platform can fill none of it.** 启动与终端 drew its heading above a
 login-item switch that `Autostart::is_supported` had already (correctly) refused to draw, because a
