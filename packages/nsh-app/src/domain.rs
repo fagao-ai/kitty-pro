@@ -55,10 +55,29 @@ pub fn mode_label(mode: TunnelMode) -> &'static str {
     }
 }
 
-/// This build can run the embedded EasyTier outbound. The browser channel
-/// cannot start a native core, so it does not offer a switch that could only
-/// fail.
-pub const EASY_TIER_SUPPORTED: bool = !cfg!(target_arch = "wasm32");
+/// Only a phone offers EasyTier. Taking over every app's traffic needs a virtual
+/// interface, and only Android's `VpnService` grants one without a privileged
+/// helper; a desktop in system-proxy mode carries just the apps that honour the
+/// proxy, so an overlay switch there promises a reach it cannot deliver — the
+/// user asked for it held back. The browser channel could not start a native
+/// core either. The settings stay device-local (they never enter
+/// `SyncSnapshot`); a profile that already holds them keeps them, and only the
+/// card and the request are gated.
+pub const EASY_TIER_SUPPORTED: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
+/// The EasyTier settings a connection request may carry on this platform.
+///
+/// Disabled rather than erased: the profile keeps what was typed, but a
+/// desktop or browser must not start the overlay even from a
+/// profile that holds `enabled: true` — same rule as the card, one level
+/// down, so a copied profile cannot smuggle the outbound onto a machine
+/// that cannot route for it.
+pub fn easy_tier_for_request(mut settings: EasyTierSettings) -> EasyTierSettings {
+    if !EASY_TIER_SUPPORTED {
+        settings.enabled = false;
+    }
+    settings
+}
 
 /// One entry per line, with blank lines and surrounding spaces removed.
 pub fn easy_tier_lines(value: &str) -> Vec<String> {
@@ -3030,6 +3049,28 @@ mod diagnostics_tests {
         assert!(!SettingsSection::EasyTier.available(false, false));
         assert!(SettingsSection::EasyTier.visible_on("mesh", true, false, true));
         assert!(!SettingsSection::EasyTier.visible_on("mesh", true, false, false));
+    }
+
+    /// The request gate mirrors the card gate: a desktop keeps the typed
+    /// settings in the profile but starts no overlay from them, while a phone
+    /// passes them through untouched. The gate reads the compile-time constant
+    /// (like `connection_custom_rules` reads `process_rules_supported`), so the
+    /// assertion branches on it rather than pretending a desktop binary can
+    /// answer for a phone.
+    #[test]
+    fn a_request_carries_easy_tier_only_where_the_card_is_offered() {
+        let typed = EasyTierSettings {
+            enabled: true,
+            network_name: "office".into(),
+            peers: vec!["tcp://198.51.100.10:11010".into()],
+            ..EasyTierSettings::default()
+        };
+        let gated = easy_tier_for_request(typed.clone());
+        assert_eq!(gated.enabled, EASY_TIER_SUPPORTED);
+        // Whatever the platform, the rest of the settings survive the gate:
+        // nothing erases what a profile already holds.
+        assert_eq!(gated.network_name, typed.network_name);
+        assert_eq!(gated.peers, typed.peers);
     }
 
     #[test]

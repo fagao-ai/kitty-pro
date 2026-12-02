@@ -3010,7 +3010,9 @@ fn build_request(parts: RequestParts) -> ConnectionRequest {
         dns_overrides,
         config_script: script_applied.then_some(config_script),
         group_selections,
-        easy_tier,
+        // One gate for the real start and the preview: a platform that cannot
+        // route for the overlay must not start it from a synced profile either.
+        easy_tier: crate::domain::easy_tier_for_request(easy_tier),
     }
 }
 

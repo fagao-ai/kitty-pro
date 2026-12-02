@@ -3030,27 +3030,46 @@ fn the_settings_search_keeps_only_the_cards_that_answer() {
     );
 }
 
-/// EasyTier is configured here rather than in a second app: the saved settings
-/// are what turns the native outbound on, and they are device-local.
+/// EasyTier is a phone's card. Taking over every app's traffic needs a virtual
+/// interface, and only Android's `VpnService` grants one without a privileged
+/// helper, so a desktop in system-proxy mode cannot deliver what the switch
+/// promises. The card — and its search words — must be gone here, not disabled.
 #[test]
-fn easy_tier_settings_are_saved_without_a_second_vpn() {
-    let (mut app, _profile) = desktop_test("easy_tier_settings_are_saved_without_a_second_vpn");
+fn a_desktop_does_not_offer_easy_tier() {
+    let (mut app, _profile) = desktop_test("a_desktop_does_not_offer_easy_tier");
     app.wait_for("Kitty Pro").unwrap();
     app.press("设置").unwrap();
+    app.wait_for("流量走向").unwrap();
+    assert!(!app.shows("EasyTier 组网"), "the desktop drew the card");
     app.type_text("搜索设置", "mesh").unwrap();
-    app.wait_for("EasyTier 组网").unwrap();
+    app.wait_for("没有匹配的设置项").unwrap();
+}
 
-    app.type_text("label:网络名称", "office").unwrap();
-    app.type_text("label:网络密钥", "hunter2").unwrap();
-    app.type_text("label:主机名", "phone").unwrap();
-    app.type_text("label:IPv4 地址", "10.144.0.10/24").unwrap();
-    app.press("role:switch[启用 EasyTier 组网]").unwrap();
-    app.press("对端与路由").unwrap();
-    app.wait_for("对端").unwrap();
-    app.type_text("label:对端", "tcp://198.51.100.10:11010")
-        .unwrap();
-    app.press("保存").unwrap();
-
+/// The phone's own end-to-end save cannot run here: the gate is the compile-time
+/// `cfg!` of the real binary (as `autostart::SUPPORTED` is), and the suite is a
+/// desktop binary even when its environment says phone. What a desktop *can*
+/// prove is the half the user asked for: settings a profile already holds
+/// survive untouched — the card is gone, but nothing erases what was typed.
+#[test]
+fn easy_tier_settings_in_a_profile_survive_on_a_desktop() {
+    let (mut app, _profile) = seeded_test(
+        "easy_tier_settings_in_a_profile_survive_on_a_desktop",
+        r#"{
+          "easy_tier": {
+            "enabled": true,
+            "network_name": "office",
+            "network_secret": "hunter2",
+            "hostname": "phone",
+            "ipv4": "10.144.0.10/24",
+            "peers": ["tcp://198.51.100.10:11010"]
+          }
+        }"#,
+    );
+    app.wait_for("Kitty Pro").unwrap();
+    app.press("设置").unwrap();
+    app.wait_for("流量走向").unwrap();
+    // Any persisted write will do; the appearance switch is the cheapest.
+    app.press("role:switch[深色模式]").unwrap();
     wait_until_profile(
         |saved| {
             let Ok(profile) = serde_json::from_str::<serde_json::Value>(saved) else {

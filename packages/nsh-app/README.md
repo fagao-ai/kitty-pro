@@ -69,7 +69,7 @@ All six destinations are ported: Overview, Nodes, Subscriptions, Rules, Logs and
 | 订阅 | Import from a URL or pasted links, refresh one or all, switch the active one, edit a row's name and source in place, delete |
 | 规则 | Custom routing rules and per-domain DNS, on two tabs, with the process picker, plus the QuickJS override on Settings |
 | 日志 | The routed connections and the core's own lines, filtered by tally and search |
-| 设置 | Appearance and language, where traffic goes, how the machine hands it over, EasyTier overlay membership, login item, cloud sync, app updates, the config script, the diagnostic report — the last of those cards' rows belong to a desktop, so the cards are withheld elsewhere (see [The same screens on a phone](#the-same-screens-on-a-phone)) |
+| 设置 | Appearance and language, where traffic goes, how the machine hands it over, EasyTier overlay membership (phone only), login item, cloud sync, app updates, the config script, the diagnostic report — several cards' rows belong to one idiom only, so the cards are withheld elsewhere (see [The same screens on a phone](#the-same-screens-on-a-phone)) |
 
 The overview carries the switch that points the operating system at the core. Connecting
 opens a listener on 7890; that switch is what makes anything use it, so it stays on 总览 beside
@@ -439,13 +439,31 @@ exists.
 EasyTier starts its own it revokes Kitty's, which is the reported "EasyTier 一开，Kitty 就不工作".
 FlClash avoids the same collision by keeping one tunnel and carrying EasyTier inside its core. This
 crate follows that model: the Settings card writes an `easytier` outbound into the config, and the
-Go bridge runs the upstream EasyTier core. On Android that is EasyTier's native Rust core through
+Go bridge runs the upstream EasyTier core.
+
+**The card is a phone's, and only a phone's** (2026-12-02, the user's call). Taking over every
+app's traffic needs a virtual interface; only Android's `VpnService` grants one without a
+privileged helper, and a desktop in system-proxy mode carries just the apps that honour the
+proxy — `ping sube-mac.et.net` from a terminal never enters the core, so the switch promises a
+reach it cannot deliver. `domain::EASY_TIER_SUPPORTED` is therefore the phone platforms' `cfg!`
+(the browser could not start a native core either), the Settings card and its search words
+follow it through `SettingsSection::available`, and `domain::easy_tier_for_request` disables
+the settings inside `build_request` on every other platform — one gate for the real start and
+the group preview, so a profile copied from a phone cannot start an outbound the machine
+cannot route for. Disabled, not erased: a desktop profile keeps what was typed, and the
+settings stay device-local either way. `a_desktop_does_not_offer_easy_tier` and
+`easy_tier_settings_in_a_profile_survive_on_a_desktop` pin the two halves; the phone's own
+save path cannot run in this suite because the gate is the compile-time platform of the test
+binary, exactly as `autostart::SUPPORTED` is.
+
+On Android the core is EasyTier's native Rust core through
 `easytier-ffi` (vendored under `packages/singbox/bridge/native`, build tag `easytier_native`): full
 connectivity mode, wildcard TCP/UDP listeners, STUN and hole punching — the phone reaches LAN peers
 directly and accepts inbound peer connections, which the wasm guest cannot do. The VPN process is
 already excluded from its own tunnel (`addDisallowedApplication`), so the native core's sockets stay
-on the physical network without a protect callback. Desktop builds still run the wasm guest through
-`easytier-go`/wazero. The bridge gives it a
+on the physical network without a protect callback. The wasm guest through
+`easytier-go`/wazero remains in the bridge for non-Android native builds, but no UI offers it
+any more. The bridge gives it a
 private state directory beside `profile.json` (not Android's unreliable `UserCacheDir`), sends its
 control sockets through sing-box's dialer, and disables EasyTier's own TUN with
 `no_tun = true`. On the wasm engine, `wss://` peers ride a host-owned WebSocket tunnel: the published `easytier-go`
