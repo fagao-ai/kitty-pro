@@ -187,7 +187,11 @@ func (reactor *Reactor) runTunnelRead(_ uint32, tunnel *tunnelState) {
 	}
 }
 
-func (reactor *Reactor) TakeTunnelReceive(operation uint64) ([]byte, error) {
+// A zero capacity is a length probe: the guest calls take_tunnel_receive
+// with a null destination first to size its buffer, then calls again to
+// copy. The probe must report the payload length without consuming the
+// operation, matching the upstream JS runtime's two-phase contract.
+func (reactor *Reactor) TakeTunnelReceive(operation uint64, capacity uint32, probe bool) ([]byte, error) {
 	reactor.mu.Lock()
 	waiter, exists := reactor.tunnelReads[operation]
 	if !exists || reactor.operations[operation] != operationTunnelRead {
@@ -204,13 +208,27 @@ func (reactor *Reactor) TakeTunnelReceive(operation uint64) ([]byte, error) {
 		return nil, ErrPending
 	}
 
+	if probe {
+		if tunnel.readReady {
+			length := len(tunnel.readMessage)
+			reactor.mu.Unlock()
+			return make([]byte, length), nil
+		}
+		err := tunnel.readErr
+		reactor.mu.Unlock()
+		if err == nil {
+			err = ErrTunnelClosed
+		}
+		return nil, err
+	}
+
 	var message []byte
 	var err error
 	if tunnel.readReady {
 		message = tunnel.readMessage
 		tunnel.readMessage = nil
 		tunnel.readReady = false
-		if uint32(len(message)) > waiter.capacity {
+		if uint32(len(message)) > waiter.capacity || uint32(len(message)) > capacity {
 			err = fmt.Errorf("%w: tunnel payload exceeds submitted capacity", ErrInvalid)
 		}
 	} else {

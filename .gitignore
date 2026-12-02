@@ -17,3 +17,5 @@
 # 在 crate 目录里跑 Cargo 还会生成嵌套的 target/，`/target` 只忽略仓库根那一个。
 .nsh/
 packages/*/target/
+# `go build ./...` 在 bridge 目录里落下的宿主二进制。
+packages/singbox/bridge/singbox-bridge

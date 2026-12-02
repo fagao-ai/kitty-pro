@@ -160,9 +160,13 @@ func (adapter *Adapter) takeTunnelReceive(
 	destination uint32,
 	capacity uint32,
 ) int32 {
-	data, err := adapter.reactor.TakeTunnelReceive(operation)
+	probe := destination == 0 && capacity == 0
+	data, err := adapter.reactor.TakeTunnelReceive(operation, capacity, probe)
 	if err != nil {
 		return tunnelStatus(err)
+	}
+	if probe {
+		return int32(len(data))
 	}
 	if uint32(len(data)) > capacity {
 		return statusMemory

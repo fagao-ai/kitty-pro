@@ -21,7 +21,7 @@ func easyTierPlatformServices(dialer N.Dialer) platform.Services {
 		Sockets:     easyTierPlatform{dialer: dialer},
 		DNS:         easyTierDNS{dialer: dialer},
 		Environment: easyTierEnvironment{dialer: dialer},
-		Tunnels:     easyTierWebSocketTunnels{dialer: dialer},
+		Tunnels:     easyTierWebSocketTunnels{dialer: dialer, dns: easyTierDNS{dialer: dialer}},
 	}
 }
 

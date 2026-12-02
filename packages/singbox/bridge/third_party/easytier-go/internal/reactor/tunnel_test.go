@@ -118,10 +118,10 @@ func TestTunnelPreservesMessageBoundaries(t *testing.T) {
 	if err := runtime.StartTunnelReceive(handle, 20, 1024); err != nil {
 		t.Fatalf("start receive: %v", err)
 	}
-	message, err := runtime.TakeTunnelReceive(20)
+	message, err := runtime.TakeTunnelReceive(20, 1024, false)
 	for errors.Is(err, ErrPending) {
 		<-runtime.Completions()
-		message, err = runtime.TakeTunnelReceive(20)
+		message, err = runtime.TakeTunnelReceive(20, 1024, false)
 	}
 	if err != nil {
 		t.Fatalf("take receive: %v", err)
@@ -133,16 +133,51 @@ func TestTunnelPreservesMessageBoundaries(t *testing.T) {
 	if err := runtime.StartTunnelReceive(handle, 21, 1024); err != nil {
 		t.Fatalf("start second receive: %v", err)
 	}
-	message, err = runtime.TakeTunnelReceive(21)
+	message, err = runtime.TakeTunnelReceive(21, 1024, false)
 	for errors.Is(err, ErrPending) {
 		<-runtime.Completions()
-		message, err = runtime.TakeTunnelReceive(21)
+		message, err = runtime.TakeTunnelReceive(21, 1024, false)
 	}
 	if err != nil {
 		t.Fatalf("take second receive: %v", err)
 	}
 	if string(message) != string([]byte{3, 4, 5}) {
 		t.Fatalf("second message = %v", message)
+	}
+}
+
+func TestTunnelReceiveProbeReportsLengthWithoutConsuming(t *testing.T) {
+	runtime, tunnel := newTunnelReactor(t)
+	handle := openTunnel(t, runtime)
+
+	tunnel.incoming <- []byte{7, 8, 9}
+	if err := runtime.StartTunnelReceive(handle, 60, 1024); err != nil {
+		t.Fatalf("start receive: %v", err)
+	}
+	var probed []byte
+	var err error
+	for {
+		probed, err = runtime.TakeTunnelReceive(60, 0, true)
+		if !errors.Is(err, ErrPending) {
+			break
+		}
+		<-runtime.Completions()
+	}
+	if err != nil {
+		t.Fatalf("probe receive: %v", err)
+	}
+	if len(probed) != 3 {
+		t.Fatalf("probe length = %d, want 3", len(probed))
+	}
+	message, err := runtime.TakeTunnelReceive(60, 3, false)
+	if err != nil {
+		t.Fatalf("copy receive after probe: %v", err)
+	}
+	if string(message) != string([]byte{7, 8, 9}) {
+		t.Fatalf("copied message = %v", message)
+	}
+	if _, err := runtime.TakeTunnelReceive(60, 0, true); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("probe after copy = %v, want invalid", err)
 	}
 }
 
@@ -156,7 +191,7 @@ func TestTunnelReceiveRejectsOversizedPayload(t *testing.T) {
 	}
 	var err error
 	for {
-		_, err = runtime.TakeTunnelReceive(30)
+		_, err = runtime.TakeTunnelReceive(30, 1024, false)
 		if !errors.Is(err, ErrPending) {
 			break
 		}
@@ -202,7 +237,7 @@ func TestTunnelCloseWakesPendingReceive(t *testing.T) {
 	_ = tunnel.Close()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		_, err := runtime.TakeTunnelReceive(50)
+		_, err := runtime.TakeTunnelReceive(50, 1024, false)
 		if errors.Is(err, ErrTunnelClosed) {
 			break
 		}

@@ -22,6 +22,10 @@ the tunnel side of the WASI ABI.
   `TakeTunnelReceive`, `StartTunnelSend`, `TakeTunnelSend`), tunnel handle
   lifecycle in `CloseHandle` / `Close` / `CancelOperation`, and a nil-guard on
   the cancel read-task launch.
+  `TakeTunnelReceive` honours the guest's two-phase contract: a call with a
+  null destination and zero capacity is a length probe that must not consume
+  the queued message; only the follow-up copy call does. The first
+  implementation consumed on the probe and every handshake failed with -4.
 - `internal/hostabi`: exports the six `*_tunnel_*` imports the core declares
   under `wasm-host-tunnel-outbound`, mapping `ErrTunnelClosed` to the guest's
   `HOST_TUNNEL_CLOSED` (-10).

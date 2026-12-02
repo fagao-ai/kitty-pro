@@ -3,3 +3,5 @@
 package main
 
 func easyTierDebugLog(string) {}
+
+func easyTierDebugSetFile(string) {}

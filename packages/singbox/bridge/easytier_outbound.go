@@ -259,6 +259,7 @@ func (o *easyTierOutbound) init() error {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return fmt.Errorf("easytier: create state directory: %w", err)
 	}
+	easyTierDebugSetFile(stateDir)
 	host, err := corehost.New(o.ctx, corehost.Options{
 		Platform: easyTierPlatformServices(o.dialer),
 		LogWriter: easyTierLogWriter{

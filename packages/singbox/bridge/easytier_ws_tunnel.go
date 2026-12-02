@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 // leaves through the same interface the rest of EasyTier uses.
 type easyTierWebSocketTunnels struct {
 	dialer N.Dialer
+	dns    easyTierDNS
 }
 
 func (easyTierWebSocketTunnels) SupportsScheme(scheme string) bool {
@@ -48,10 +50,18 @@ func (t easyTierWebSocketTunnels) Connect(
 	}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			return t.dialContext(ctx, network, address)
+			connection, err := t.dialResolved(ctx, network, address, false)
+			if err != nil {
+				easyTierDebugLog("tunnel dial " + address + " failed: " + err.Error())
+			}
+			return connection, err
 		},
 		DialTLSContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			return t.dialTLSContext(ctx, network, address)
+			connection, err := t.dialResolved(ctx, network, address, true)
+			if err != nil {
+				easyTierDebugLog("tunnel tls dial " + address + " failed: " + err.Error())
+			}
+			return connection, err
 		},
 	}
 	defer transport.CloseIdleConnections()
@@ -60,34 +70,45 @@ func (t easyTierWebSocketTunnels) Connect(
 		HTTPHeader: header,
 	})
 	if err != nil {
+		easyTierDebugLog("tunnel upgrade " + target.String() + " failed: " + err.Error())
 		return nil, fmt.Errorf("easytier: tunnel websocket upgrade with %s: %w", target.Host, err)
 	}
+	easyTierDebugLog("tunnel established " + target.String())
+	// EasyTier frames its own packets, so the transport must not impose a
+	// message ceiling; coder/websocket defaults to 32 KiB and would drop the
+	// handshake. The upstream JS runtime reads with unlimited limits too.
+	socket.SetReadLimit(-1)
 	return &easyTierWebSocketTunnel{socket: socket}, nil
 }
 
-func (t easyTierWebSocketTunnels) dialContext(
+// The easytier outbound's dialer has no domain_resolver: sing-box expects the
+// router to resolve before dialing, and the WASI connector bypasses the
+// router. Resolve the tunnel host through the same bootstrap DNS the guest
+// uses, then dial the literal address so no resolver is needed on the path.
+func (t easyTierWebSocketTunnels) dialResolved(
 	ctx context.Context,
 	_ string,
 	address string,
+	useTLS bool,
 ) (net.Conn, error) {
-	remote := M.ParseSocksaddr(address)
-	return t.dialer.DialContext(ctx, N.NetworkTCP, remote)
-}
-
-func (t easyTierWebSocketTunnels) dialTLSContext(
-	ctx context.Context,
-	_ string,
-	address string,
-) (net.Conn, error) {
+	host, port, splitErr := net.SplitHostPort(address)
+	if splitErr != nil {
+		return nil, splitErr
+	}
+	if _, err := netip.ParseAddr(host); err != nil {
+		addresses, lookupErr := t.dns.LookupIP(ctx, platform.DNSQuery{Host: host, IPVersion: 4})
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		if len(addresses) == 0 {
+			return nil, fmt.Errorf("easytier: tunnel host %s has no IPv4 address", host)
+		}
+		address = net.JoinHostPort(addresses[0].String(), port)
+	}
 	remote := M.ParseSocksaddr(address)
 	connection, err := t.dialer.DialContext(ctx, N.NetworkTCP, remote)
-	if err != nil {
-		return nil, err
-	}
-	host, _, splitErr := net.SplitHostPort(address)
-	if splitErr != nil {
-		_ = connection.Close()
-		return nil, splitErr
+	if err != nil || !useTLS {
+		return connection, err
 	}
 	tlsConnection := tls.Client(connection, &tls.Config{ServerName: host})
 	if err := tlsConnection.HandshakeContext(ctx); err != nil {
@@ -109,6 +130,9 @@ func (t *easyTierWebSocketTunnel) Send(ctx context.Context, message []byte) erro
 
 func (t *easyTierWebSocketTunnel) Receive(ctx context.Context) ([]byte, error) {
 	_, message, err := t.socket.Read(ctx)
+	if err != nil {
+		easyTierDebugLog(fmt.Sprintf("tunnel receive failed: %v (message %d bytes)", err, len(message)))
+	}
 	return message, err
 }
 
