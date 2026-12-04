@@ -330,8 +330,18 @@ jobs:
           $exe = Get-ChildItem $stage -Recurse -Filter '*.exe' | Select-Object -First 1
           $dll = Get-ChildItem $stage -Recurse -Filter kitty_singbox.dll |
             Select-Object -First 1
+          $appMetadata = Get-ChildItem $stage -Recurse -Filter app.json |
+            Where-Object { $_.FullName -match '[\\/]nsh[\\/]app\.json$' } |
+            Select-Object -First 1
+          $updaterConfig = Get-ChildItem $stage -Recurse -Filter nsh-updater.json |
+            Where-Object { $_.FullName -match '[\\/]nsh[\\/]assets[\\/]nsh-updater\.json$' } |
+            Select-Object -First 1
           if (-not $exe) { throw "$(Split-Path $zip -Leaf) holds no executable" }
           if (-not $dll) { throw "$(Split-Path $zip -Leaf) holds no kitty_singbox.dll" }
+          if (-not $appMetadata) { throw "$(Split-Path $zip -Leaf) holds no nsh/app.json" }
+          if (-not $updaterConfig) {
+            throw "$(Split-Path $zip -Leaf) holds no nsh/assets/nsh-updater.json"
+          }
           # The in-app update check reads the CPU out of the asset name, and the
           # MSI carries the same version triplet as the portable archive beside it.
           $msi = "$env:GITHUB_WORKSPACE/dist/windows/Kitty-Pro-$version-windows-$arch.msi"
@@ -340,6 +350,9 @@ jobs:
             -d "AppVersion=$version" `
             -d "ExePath=$($exe.FullName)" `
             -d "DllPath=$($dll.FullName)" `
+            -d "AppMetadataPath=$($appMetadata.FullName)" `
+            -d "UpdaterConfigPath=$($updaterConfig.FullName)" `
+            -d "MsiMarkerPath=$env:GITHUB_WORKSPACE/scripts/windows/msi-installed.txt" `
             -out $msi `
             "$env:GITHUB_WORKSPACE/scripts/windows/kitty-pro.wxs"
           if (-not (Test-Path $msi)) { throw "wix produced no $msi" }
@@ -449,6 +462,10 @@ jobs:
           # whose core never appeared.
           if [[ "${{ matrix.id }}" == windows ]]; then
             test -n "$(find "$check_dir" -type f -name 'kitty_singbox.dll' -print -quit)"
+            test -n "$(find "$check_dir" -type f -path '*/nsh/app.json' -print -quit)"
+            test -n "$(
+              find "$check_dir" -type f -path '*/nsh/assets/nsh-updater.json' -print -quit
+            )"
           fi
           # NSH's installer refuses a bundle whose signature does not verify.
           # Catch that here rather than in every user's update.
@@ -656,8 +673,7 @@ jobs:
           log="$RUNNER_TEMP/kitty-pro-web-${{ matrix.id }}.log"
           if ! {
               cargo build --locked --release -p kitty-server
-              (cd packages/nsh-app && nsh package --target web \
-                  -o "$GITHUB_WORKSPACE/dist/web/site")
+              bash scripts/build-web.sh -o "$GITHUB_WORKSPACE/dist/web/site"
           } 2>&1 | tee "$log"; then
             {
               echo "### Web ${{ matrix.name }} build failure"
@@ -715,6 +731,9 @@ jobs:
           tar -xzf "dist/web/${{ matrix.archive_name }}.tar.gz" -C "$check"
           test -x "$check/kitty-pro-web-server"
           test -f "$check/public/index.html"
+          app_version="$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -er '.packages[] | select(.name == "kitty-pro") | .version')"
+          test "$(<"$check/public/kitty-pro-version.txt")" = "$app_version"
           # `find -quit`, not `ls | grep -q`: grep stops at its first match and
           # leaves `ls` writing into a closed pipe, and under `pipefail` that
           # SIGPIPE fails the step on the exact archive this step exists to approve.
@@ -1002,6 +1021,35 @@ jobs:
             --notes release-body.md \
             -o release-manifest \
             "${archives[@]}"
+          msi="$(find release-assets -type f \
+            -name 'Kitty-Pro-[0-9]*-windows-*.msi' -print -quit)"
+          test -n "$msi"
+          version=$(jq -r .version release-manifest/latest.json)
+          sha256=$(sha256sum "$msi" | cut -d ' ' -f 1)
+          size=$(stat -c %s "$msi")
+          msi_name=${msi##*/}
+          jq --arg url "$msi_name" --arg sha256 "$sha256" --argjson size "$size" \
+            '.platforms["windows-x86_64-msi"] = {url: $url, sha256: $sha256, size: $size}' \
+            release-manifest/latest.json > release-manifest/latest.json.tmp
+          mv release-manifest/latest.json.tmp release-manifest/latest.json
+          # The desktop half of the manifest is generated from the archives; the
+          # APK is published beside them and keyed `android`, which is what
+          # `nsh_updater::platform()` asks for on a phone. Exactly one APK is
+          # expected: more than one means the artifact contains a stale or
+          # coexist build, and a silent pick could hand phones the wrong one.
+          apks=()
+          while IFS= read -r -d '' apk; do
+            apks+=("$apk")
+          done < <(find release-assets -type f -name 'Kitty-Pro-*.apk' -print0)
+          test "${#apks[@]}" -eq 1
+          apk="${apks[0]}"
+          sha256=$(sha256sum "$apk" | cut -d ' ' -f 1)
+          size=$(stat -c %s "$apk")
+          apk_name=${apk##*/}
+          jq --arg url "$apk_name" --arg sha256 "$sha256" --argjson size "$size" \
+            '.platforms["android"] = {url: $url, sha256: $sha256, size: $size}' \
+            release-manifest/latest.json > release-manifest/latest.json.tmp
+          mv release-manifest/latest.json.tmp release-manifest/latest.json
 
       - name: Publish tagged release
         uses: softprops/action-gh-release@v2

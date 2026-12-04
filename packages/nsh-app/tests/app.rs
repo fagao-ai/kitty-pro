@@ -3651,6 +3651,27 @@ fn open_sync_target(app: &mut Headless) {
     app.press("备份位置").unwrap();
 }
 
+#[test]
+fn the_sync_age_uses_the_engine_clock() {
+    let _profile = Profile::claim("the_sync_age_uses_the_engine_clock");
+    write_sync_json(
+        &COMPLETE_SYNC_JSON.replace("\"last_sync_at\": 0", "\"last_sync_at\": 1700000000"),
+    );
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(1280.0), px(2400.0)),
+        environment: environment(),
+        clock: nsh_core::time::Clock::manual(
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_007_200),
+        ),
+        ..EngineConfig::new(kitty_pro::app_root())
+    })
+    .expect("the app starts with an engine clock");
+    app.wait_for("Kitty Pro").unwrap();
+    app.press("设置").unwrap();
+    app.wait_for("已同步").unwrap();
+    app.wait_for("2 小时前").unwrap();
+}
+
 /// The card reads the settings file on disk and says which of three states it found. Off,
 /// never-run and already-synced are different answers to "is my other device current", and a
 /// card that called a disabled sync 已同步 would send the user away believing too much.

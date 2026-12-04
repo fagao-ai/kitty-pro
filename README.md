@@ -157,7 +157,7 @@ does not equal its `Host`.
 
 ```sh
 # 1. the interface
-(cd packages/nsh-app && nsh package --target web -o /tmp/kitty-web)
+bash scripts/build-web.sh -o /tmp/kitty-web
 
 # 2. the process that runs the proxy, pointed at the site just built
 KITTY_WEB_DIR="/tmp/kitty-web/Kitty Pro" ./target/debug/kitty-pro-web-server
@@ -289,14 +289,24 @@ NSH crate, each with a `.sha256` sidecar:
   the in-app update archive; the zip is written without resource forks so
   `unzip` also leaves a valid signature. The dmg comes from
   `scripts/build-dmg.sh`, which mounts what it wrote and verifies the bundle's
-  signature inside it before the release sees it.
+  signature inside it before the release sees it. The MSI installs the same
+  updater metadata as the portable zip under `nsh/`, plus a marker file that
+  tells the app Windows owns the installation. The manifest keeps
+  `windows-x86_64` for the portable ZIP and adds `windows-x86_64-msi` for the MSI;
+  each installation selects the matching entry.
 - **Android**: `Kitty-Pro-arm64-v8a-armeabi-v7a-<version>.apk`, one archive
   carrying both ARM ABIs, built by `scripts/build-android.sh` and signed with the
-  release keystore in the repository's `ANDROID_KEYSTORE_*` secrets
+  release keystore in the repository's `ANDROID_KEYSTORE_*` secrets. The release
+  workflow adds it to `latest.json` under the `android` key, which is what
+  `nsh_updater::platform()` asks for on a phone, so the in-app updater can
+  download it even though `nsh update-manifest` only sees the desktop archives.
 - **Web server**: `Kitty-Pro-web-linux-x86_64.tar.gz` and
   `Kitty-Pro-web-macos-aarch64.tar.gz`, each holding the browser page beside the
   native process that runs the core for it — a browser cannot load a Go archive,
-  so the two halves ship together and are built on the machine that runs them
+  so the two halves ship together and are built on the machine that runs them.
+  Each archive stamps the page version beside its static assets. When a newer
+  site is deployed beside an already-running server, open pages can detect it and
+  reload the browser assets; this does not replace or upgrade the server process.
 
 Run the workflow manually from the repository's **Actions** page, or push a tag
 such as `v1.0.14`; a `v*` tag also creates the GitHub Release and attaches the
@@ -328,17 +338,39 @@ and at most once a day, remembered in `<data dir>/update.json` beside
 `profile.json`, and can be switched off; the button on the card ignores the
 throttle.
 
-On a packaged desktop app the card can download and install the release in
-place, then restart into it. That step does not read the GitHub API response:
-it reads the `latest.json` that `nsh update-manifest` publishes beside the
-archives, verifies the archive's declared size and SHA-256, and lets NSH's
-installer replace the app directory. A development run, a phone or the browser
-still ends at the release page; so does an install in a directory the user
-cannot write, and so does 1.0.19, whose bundle predates the updater config. The
-1.0.19 binary itself has no install code either: moving to the first release
-with this feature is one manual download. A Windows MSI install, which puts
-only the executable and core in Program Files, keeps the installer path for
-the same reason: there is no updater config or writable app directory there.
+`bash scripts/build-web.sh` packages the Web page and writes its version marker;
+CI and local builds use the same command. The Web page checks that marker at
+startup and every five minutes while automatic checks are enabled. If a newer
+site has been deployed to the server, the card announces it and offers **刷新到新版**.
+Reloading fetches the deployed HTML and hashed assets again; proxy settings and
+other server-side data remain on the server. A browser cannot replace the Web
+server executable, so updating that process still requires deploying the new
+server package separately.
+
+An absent or invalid page version marker is reported as an unknown version;
+the server never substitutes its own binary version for the page's version.
+`scripts/e2e-web.sh --site OLD_OUTPUT --upgrade-site NEW_OUTPUT` tests two real
+versioned Web builds: it deploys the newer assets while the old page stays open,
+then checks the refresh action, the new running page version and Wasm asset,
+the cleared update prompt, and the preserved server profile.
+
+On a packaged desktop app or a published Android APK the card can download and
+install the release. The step does not read the GitHub API response: it reads the
+`latest.json` that `nsh update-manifest` publishes beside the archives, verifies
+the selected package's declared size and SHA-256, and then either lets NSH's
+installer replace the app directory, launches the MSI for an installer-owned
+Windows install, or hands the APK to Android's package installer. Android asks
+the user to allow "install unknown apps" the first time; after that the system
+installer performs the upgrade over the existing package and keeps its data. A
+downloaded APK is cached by SHA-256 and rechecked before reuse, including after
+the permission detour. Startup and download checks remove updater-owned files
+older than 24 hours while retaining the selected package during a download retry.
+A development run still ends at the release page, as does an old portable install
+in a directory the user cannot write and 1.0.19, whose bundle predates the
+updater config. The 1.0.19 binary itself has no install code either: moving to
+the first release with this feature is one manual download. The Web browser can
+reload newer page assets as described above, but it cannot install the server
+binary.
 
 The release page remains where the `.sha256` files published next to every
 asset stay useful, and it is the fallback whenever the self-updater declines.

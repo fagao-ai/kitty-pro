@@ -29,9 +29,10 @@ nsh-platform-macos = { version = "0.7.2", default-features = false, optional = t
 nsh-platform-linux = { version = "0.7.2", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-# Only the one-time cleanup of the `Run` value older builds wrote: NSH's own login item has
-# no registry API the app needs to name.
 windows-registry = "0.6"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys = { version = "0.3", features = ["Window", "Location"] }
 
 [dev-dependencies]
 proxy-core = { workspace = true }

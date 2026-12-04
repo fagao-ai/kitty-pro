@@ -333,6 +333,11 @@ pub struct AppStore {
     /// absence of one. Folding them together makes a failed check read as "no update", which is
     /// the one confusion that leaves a user on an old build.
     update_status: Signal<Option<api::update::AppUpdateStatus>>,
+    /// Version of the browser assets currently served by the control server.
+    web_page_version: Signal<Option<String>>,
+    web_page_version_busy: Signal<bool>,
+    web_page_version_error: Signal<Option<String>>,
+    web_page_version_announced: Signal<Option<String>>,
     /// The remembered update settings, `None` until read.
     update_settings: Signal<Option<api::update::UpdateSettings>>,
     update_busy: Signal<bool>,
@@ -443,6 +448,10 @@ impl AppStore {
             sync_conflict: signal(None),
             sync_remote_counts: signal(None),
             update_status: signal(None),
+            web_page_version: signal(None),
+            web_page_version_busy: signal(false),
+            web_page_version_error: signal(None),
+            web_page_version_announced: signal(None),
             update_settings: signal(None),
             update_busy: signal(false),
             update_install_busy: signal(false),
@@ -903,7 +912,7 @@ impl AppStore {
         // The moment this connection's counting starts from, and it moves with the same call that
         // used to zero the figure: a reconnect bumps the generation, so it is a new uptime, which
         // is what the user sees happen when 启动代理 is pressed again.
-        let started = std::time::Instant::now();
+        let started = nsh_core::time::now();
         self.uptime_seconds.set(Some(0));
         self.work(async move {
             loop {
@@ -932,7 +941,7 @@ impl AppStore {
                 // particular read landed.
                 self.uptime_seconds.set(Some(crate::domain::uptime_since(
                     started,
-                    std::time::Instant::now(),
+                    nsh_core::time::now(),
                 )));
                 timer(Duration::from_secs(1)).await;
             }
@@ -2704,9 +2713,20 @@ impl AppStore {
     /// both; the card needs the throttle timestamp to say when it last ran, and needs the
     /// previous answer to avoid calling a failed check "已是最新".
     pub fn refresh_update_state(self) {
+        #[cfg(target_arch = "wasm32")]
+        self.start_web_page_update_poll();
         self.work(async move {
             match backend::load_update_settings().await {
-                Ok(settings) => self.update_settings.set(Some(settings)),
+                Ok(settings) => {
+                    let auto_check = settings.auto_check;
+                    self.update_settings.set(Some(settings));
+                    #[cfg(target_arch = "wasm32")]
+                    if auto_check {
+                        self.check_web_page_update();
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let _ = auto_check;
+                }
                 Err(error) => self
                     .update_error
                     .set(Some(i18n::fill("更新设置读取失败：{}", &[&error]))),
@@ -2718,7 +2738,88 @@ impl AppStore {
     /// Check for a newer release. `force` is what a press means: the daily throttle is the
     /// app's courtesy on a launch, not a reason to refuse someone who asked.
     pub fn check_for_update(self) {
+        self.check_web_page_update();
         self.run_update_check(true);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn start_web_page_update_poll(self) {
+        set_interval(Duration::from_secs(300), move || {
+            if self
+                .update_settings
+                .get_untracked()
+                .is_some_and(|settings| settings.auto_check)
+            {
+                self.check_web_page_update();
+            }
+        });
+    }
+
+    /// Check the same-origin deployment marker; the browser never downloads a server archive.
+    pub fn check_web_page_update(self) {
+        if self.web_page_version_busy.get_untracked() {
+            return;
+        }
+        self.web_page_version_busy.set(true);
+        self.work(async move {
+            match backend::web_page_version().await {
+                Ok(deployed) => {
+                    self.web_page_version_error.set(None);
+                    if crate::domain::web_page_update_available(
+                        crate::domain::APP_VERSION,
+                        &deployed.version,
+                    ) && self.web_page_version_announced.get_untracked().as_deref()
+                        != Some(deployed.version.as_str())
+                    {
+                        self.web_page_version_announced
+                            .set(Some(deployed.version.clone()));
+                        self.feedback.info(i18n::fill(
+                            "网页新版 v{} 已部署，刷新即可更新",
+                            &[&deployed.version],
+                        ));
+                    }
+                    self.web_page_version.set(Some(deployed.version));
+                }
+                Err(error) => {
+                    self.web_page_version.set(None);
+                    self.web_page_version_error
+                        .set(Some(i18n::fill("网页版本检查失败：{}", &[&error])));
+                }
+            }
+            self.web_page_version_busy.set(false);
+        });
+    }
+
+    /// Whether the served page carries a newer version than this running WebAssembly bundle.
+    pub fn web_page_update_available(&self) -> bool {
+        self.web_page_version.get().is_some_and(|deployed| {
+            crate::domain::web_page_update_available(crate::domain::APP_VERSION, &deployed)
+        })
+    }
+
+    pub fn web_page_version(&self) -> Option<String> {
+        self.web_page_version.get()
+    }
+
+    pub fn web_page_version_busy(&self) -> bool {
+        self.web_page_version_busy.get()
+    }
+
+    pub fn web_page_version_error(&self) -> Option<String> {
+        self.web_page_version_error.get()
+    }
+
+    /// Reload the browser document so it requests the deployed HTML and hashed assets again.
+    pub fn refresh_web_page(self) {
+        #[cfg(target_arch = "wasm32")]
+        if self.web_page_update_available() {
+            let reloaded =
+                web_sys::window().is_some_and(|window| window.location().reload().is_ok());
+            if !reloaded {
+                self.web_page_version_error
+                    .set(Some(i18n::tr("浏览器无法刷新页面，请手动刷新")));
+            }
+        }
     }
 
     fn run_update_check(self, force: bool) {
@@ -2776,7 +2877,7 @@ impl AppStore {
     }
 
     pub fn update_busy(&self) -> bool {
-        self.update_busy.get()
+        self.update_busy.get() || self.web_page_version_busy.get()
     }
 
     pub fn update_install_busy(&self) -> bool {
@@ -2790,6 +2891,10 @@ impl AppStore {
         self.update_status
             .get()
             .is_some_and(|status| status.can_install)
+    }
+
+    pub fn update_mechanism(&self) -> Option<api::update::AppUpdateMechanism> {
+        self.update_status.get().and_then(|status| status.mechanism)
     }
 
     pub fn update_error(&self) -> Option<String> {
@@ -2829,10 +2934,68 @@ impl AppStore {
             let result = backend::install_app_update().await;
             self.update_install_busy.set(false);
             match result {
-                Ok(api::update::AppUpdateInstall::Installed { version }) => {
+                Ok(api::update::AppUpdateInstall::Archive { version }) => {
                     self.feedback
                         .success(i18n::fill("已安装 v{}，正在重启", &[&version]));
                     nsh_core::element::desktop::restart();
+                }
+                Ok(api::update::AppUpdateInstall::Package(
+                    api::update::AppUpdatePackageInstall {
+                        version,
+                        installer_path,
+                    },
+                )) => {
+                    #[cfg(target_os = "android")]
+                    {
+                        // The system package installer owns the upgrade and asks the
+                        // user to confirm it; the app stays running underneath, so
+                        // there is no quit to call (NSH's quit is a no-op on Android).
+                        let outcome = match api::update::launch_apk_installer(&installer_path) {
+                            Ok(status) => crate::domain::android_install_outcome(&status),
+                            Err(error) => {
+                                crate::domain::AndroidInstallOutcome::Failed(error.to_string())
+                            }
+                        };
+                        match outcome {
+                            crate::domain::AndroidInstallOutcome::Launched => {
+                                self.feedback.success(i18n::fill(
+                                    "已启动 v{} 系统安装程序，请按提示完成安装",
+                                    &[&version],
+                                ))
+                            }
+                            crate::domain::AndroidInstallOutcome::NeedsPermission => self
+                                .feedback
+                                .info("请先允许本应用安装未知应用，然后再次点击安装".to_owned()),
+                            crate::domain::AndroidInstallOutcome::Failed(error) => {
+                                self.update_error.set(Some(i18n::fill(
+                                    "启动系统安装程序失败：{}，请从发布页手动安装",
+                                    &[&error],
+                                )))
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let launch_result =
+                            nsh_core::element::open_path(std::path::PathBuf::from(&installer_path))
+                                .await;
+                        let launched = launch_result.is_ok();
+                        if launched {
+                            self.feedback.success(i18n::fill(
+                                "已启动 v{} 安装程序，应用即将退出",
+                                &[&version],
+                            ));
+                            nsh_core::element::desktop::quit();
+                        } else {
+                            let error = launch_result
+                                .err()
+                                .unwrap_or_else(|| "Windows 拒绝启动安装程序".to_owned());
+                            self.update_error.set(Some(i18n::fill(
+                                "启动 Windows 安装程序失败：{}，请从发布页手动安装",
+                                &[&error],
+                            )));
+                        }
+                    }
                 }
                 Ok(api::update::AppUpdateInstall::Manual { reason, url, .. }) => {
                     self.update_error.set(Some(reason));

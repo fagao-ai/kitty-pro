@@ -172,7 +172,7 @@ pub fn format_uptime(seconds: u64) -> String {
 ///
 /// Saturating, because a clock that steps backwards should report the figure short rather than
 /// underflow it.
-pub fn uptime_since(started: std::time::Instant, now: std::time::Instant) -> u64 {
+pub fn uptime_since(started: nsh_core::time::Instant, now: nsh_core::time::Instant) -> u64 {
     now.saturating_duration_since(started).as_secs()
 }
 
@@ -288,7 +288,8 @@ mod tests {
     /// single answer is five seconds the user was still connected.
     #[test]
     fn uptime_counts_the_clock_not_the_reads() {
-        use std::time::{Duration, Instant};
+        use nsh_core::time::Instant;
+        use std::time::Duration;
 
         let started = Instant::now();
         assert_eq!(uptime_since(started, started), 0);
@@ -2338,6 +2339,40 @@ pub fn update_is_actionable(answer: Option<&api::update::AppUpdateStatus>) -> bo
     })
 }
 
+/// Whether the served browser bundle is newer than the page currently running.
+pub fn web_page_update_available(running: &str, deployed: &str) -> bool {
+    proxy_core::is_newer_version(running, deployed)
+}
+
+/// What the Android installer bridge said, reduced to what the card does next.
+///
+/// The Kotlin half returns a status string rather than raising the intent itself:
+/// `installed` once the system installer is showing, `settings` when the user must
+/// first allow installs from this app, or `error: …` with the reason. Keeping the
+/// interpretation here lets a test drive all three without a phone.
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AndroidInstallOutcome {
+    /// The system package installer is showing; the upgrade is the user's to confirm.
+    Launched,
+    /// The user was sent to the "install unknown apps" page and must return to retry.
+    NeedsPermission,
+    /// The installer could not be started; the reason is the bridge's own text.
+    Failed(String),
+}
+
+/// Classify the Android installer bridge's status string.
+#[cfg(any(target_os = "android", test))]
+pub fn android_install_outcome(status: &str) -> AndroidInstallOutcome {
+    match status {
+        "installed" => AndroidInstallOutcome::Launched,
+        "settings" => AndroidInstallOutcome::NeedsPermission,
+        other => {
+            AndroidInstallOutcome::Failed(other.strip_prefix("error: ").unwrap_or(other).to_owned())
+        }
+    }
+}
+
 /// Whether a check should be announced, and the version to name in the notice.
 ///
 /// A launch check stays quiet unless there is something to act on — the card reading 已是最新 is
@@ -3622,6 +3657,7 @@ mod update_tests {
             target: "desktop · macos · aarch64".to_owned(),
             error: None,
             can_install: true,
+            mechanism: Some(api::update::AppUpdateMechanism::Archive),
             server_time: 1_700_000_060,
         }
     }
@@ -3701,6 +3737,14 @@ mod update_tests {
             false
         ))));
         assert!(!update_is_actionable(None));
+    }
+
+    #[test]
+    fn a_web_page_update_is_actionable_only_when_the_deployed_bundle_is_newer() {
+        assert!(web_page_update_available("1.0.23", "1.0.24"));
+        assert!(!web_page_update_available("1.0.24", "1.0.23"));
+        assert!(!web_page_update_available("1.0.24", "1.0.24"));
+        assert!(!web_page_update_available("development", "1.0.24"));
     }
 
     #[test]
@@ -3804,6 +3848,30 @@ mod update_tests {
         assert_eq!(
             update_announcement(Some("9.9.8"), Some(&available)).as_deref(),
             Some("9.9.9")
+        );
+    }
+
+    /// The Android bridge answers with three shapes, and the card has to tell them
+    /// apart: a launched installer is done, a permissions detour is retryable, and
+    /// anything else has to surface the bridge's reason rather than a generic failure.
+    #[test]
+    fn the_android_bridge_status_maps_to_the_next_step() {
+        assert_eq!(
+            android_install_outcome("installed"),
+            AndroidInstallOutcome::Launched
+        );
+        assert_eq!(
+            android_install_outcome("settings"),
+            AndroidInstallOutcome::NeedsPermission
+        );
+        assert_eq!(
+            android_install_outcome("error: 安装包不存在"),
+            AndroidInstallOutcome::Failed("安装包不存在".to_owned())
+        );
+        // A bridge that answered something unexpected still reaches the user.
+        assert_eq!(
+            android_install_outcome("weird"),
+            AndroidInstallOutcome::Failed("weird".to_owned())
         );
     }
 

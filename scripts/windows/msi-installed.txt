@@ -1,0 +1,4 @@
+This file is installed by the Kitty Pro MSI. Its presence beside the
+executable tells the in-app updater that Windows owns this installation, so an
+update downloads and launches the MSI instead of replacing Program Files
+behind the installer's back.

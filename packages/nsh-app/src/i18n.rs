@@ -733,12 +733,71 @@ const ENGLISH: &[(&str, &str)] = &[
     ("打开发布页", "Open the release page"),
     ("已安装 v{}，正在重启", "Installed v{}; restarting"),
     (
+        "已启动 v{} 安装程序，应用即将退出",
+        "The v{} installer started; the app exits now",
+    ),
+    (
+        "启动 Windows 安装程序失败：{}，请从发布页手动安装",
+        "Could not start the Windows installer: {}; download it from the release page",
+    ),
+    ("Windows 拒绝启动安装程序", "Windows refused to start the installer"),
+    (
         "下载完成后会自动重启；订阅、规则和设置都会保留",
         "The app restarts when the download finishes; subscriptions, rules and settings are kept",
     ),
     (
         "正在下载并安装，完成后会自动重启；订阅、规则和设置都会保留",
         "Downloading and installing; the app restarts when it finishes, with subscriptions, rules and settings kept",
+    ),
+    (
+        "正在下载 MSI 安装包，完成后会启动系统安装程序并退出应用",
+        "Downloading the MSI; the system installer starts and the app exits when it finishes",
+    ),
+    (
+        "正在下载 APK 安装包，完成后会启动系统安装器",
+        "Downloading the APK; the system installer starts when it finishes",
+    ),
+    (
+        "下载完成后会启动系统安装器；订阅、规则和设置都会保留",
+        "The system installer starts when the download finishes; subscriptions, rules and settings are kept",
+    ),
+    (
+        "下载完成后会启动 Windows 安装程序；订阅、规则和设置都会保留",
+        "The Windows installer starts when the download finishes; subscriptions, rules and settings are kept",
+    ),
+    (
+        "已启动 v{} 系统安装程序，请按提示完成安装",
+        "Started the v{} system installer; follow its prompts to finish",
+    ),
+    (
+        "请先允许本应用安装未知应用，然后再次点击安装",
+        "Allow this app to install unknown apps, then tap install again",
+    ),
+    (
+        "启动系统安装程序失败：{}，请从发布页手动安装",
+        "Could not start the system installer: {}; download it from the release page",
+    ),
+    ("刷新到新版", "Reload to update"),
+    (
+        "新版网页已部署，刷新后加载更新内容；服务器上的配置会保留",
+        "A newer web page is deployed. Reload to apply it; server-side settings are preserved.",
+    ),
+    (
+        "网页新版 v{} 已部署，刷新即可更新",
+        "Web version v{} is deployed; reload to update",
+    ),
+    ("网页版本检查失败：{}", "Could not check the web version: {}"),
+    (
+        "浏览器无法刷新页面，请手动刷新",
+        "The browser could not reload the page; refresh it manually",
+    ),
+    (
+        "当前页面 v{} · 已部署新版 v{}",
+        "Current page v{} · deployed update v{}",
+    ),
+    (
+        "当前页面 v{} · 已部署版本 v{}",
+        "Current page v{} · deployed version v{}",
     ),
     (
         "当前安装不能应用内升级，请从发布页下载新版",

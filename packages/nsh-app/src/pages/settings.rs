@@ -858,9 +858,7 @@ fn sync_badge(store: AppStore) -> impl IntoElement {
 /// says 刚刚 about something that has never happened.
 fn sync_age(store: AppStore) -> String {
     let status = store.sync_status();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
+    let now = (nsh_core::time::unix_ms() / 1000.0) as u64;
     // `store.language()` reads the language signal, so these notes re-render on a switch —
     // the formatters take it as an argument because `domain` must stay pure and unit-testable.
     status
@@ -1440,6 +1438,14 @@ fn updates_card(store: AppStore) -> impl IntoElement {
                 },
             ))
             .child(when(
+                move || store.web_page_version_error().is_some(),
+                move || {
+                    controls::inline_note(theme::Tint::Danger, Icon::CircleAlert, move || {
+                        store.web_page_version_error().unwrap_or_default()
+                    })
+                },
+            ))
+            .child(when(
                 move || release_line(store).is_some(),
                 move || {
                     text(move || i18n::tr(&(release_line(store).unwrap_or_default())))
@@ -1484,6 +1490,16 @@ fn updates_card(store: AppStore) -> impl IntoElement {
                         move || store.check_for_update(),
                     ))
                     .child(when(
+                        move || store.web_page_update_available(),
+                        move || {
+                            controls::primary_button_state(
+                                "刷新到新版",
+                                move || store.web_page_version_busy(),
+                                move || store.refresh_web_page(),
+                            )
+                        },
+                    ))
+                    .child(when(
                         move || store.update_is_actionable() && store.update_can_install(),
                         move || {
                             controls::primary_button_state(
@@ -1522,7 +1538,11 @@ fn updates_card(store: AppStore) -> impl IntoElement {
                     )),
             )
             .child(when(
-                move || store.update_install_busy() || store.update_is_actionable(),
+                move || {
+                    store.update_install_busy()
+                        || store.update_is_actionable()
+                        || store.web_page_update_available()
+                },
                 move || {
                     text(move || i18n::tr(&install_note(store)))
                         .text_xs()
@@ -1541,6 +1561,15 @@ fn update_badge(store: AppStore) -> &'static str {
     if store.update_install_busy() {
         return "安装中";
     }
+    if store.web_page_version_busy() {
+        return "检查中";
+    }
+    if store.web_page_update_available() {
+        return "有更新";
+    }
+    if store.web_page_version_error().is_some() {
+        return "检查失败";
+    }
     domain::update_badge_label(
         store.update_display_state(),
         store.update_busy(),
@@ -1552,16 +1581,39 @@ fn update_badge(store: AppStore) -> &'static str {
 /// What the install action will do, or why it is not offered.
 fn install_note(store: AppStore) -> String {
     if store.update_install_busy() {
-        return "正在下载并安装，完成后会自动重启；订阅、规则和设置都会保留".to_owned();
+        return if store.update_mechanism() == Some(api::update::AppUpdateMechanism::Package) {
+            if cfg!(target_os = "android") {
+                "正在下载 APK 安装包，完成后会启动系统安装器".to_owned()
+            } else {
+                "正在下载 MSI 安装包，完成后会启动系统安装程序并退出应用".to_owned()
+            }
+        } else {
+            "正在下载并安装，完成后会自动重启；订阅、规则和设置都会保留".to_owned()
+        };
+    }
+    if store.web_page_update_available() {
+        return "新版网页已部署，刷新后加载更新内容；服务器上的配置会保留".to_owned();
     }
     if store.update_is_actionable() && !store.update_can_install() {
         return "当前安装不能应用内升级，请从发布页下载新版".to_owned();
+    }
+    if store.update_is_actionable()
+        && store.update_mechanism() == Some(api::update::AppUpdateMechanism::Package)
+    {
+        return if cfg!(target_os = "android") {
+            "下载完成后会启动系统安装器；订阅、规则和设置都会保留".to_owned()
+        } else {
+            "下载完成后会启动 Windows 安装程序；订阅、规则和设置都会保留".to_owned()
+        };
     }
     "下载完成后会自动重启；订阅、规则和设置都会保留".to_owned()
 }
 
 fn update_tint(store: AppStore) -> theme::Tint {
-    if store.update_is_actionable() {
+    if store.web_page_version_error().is_some() {
+        return theme::Tint::Danger;
+    }
+    if store.update_is_actionable() || store.web_page_update_available() {
         return theme::Tint::Warning;
     }
     match store.update_display_state() {
@@ -1611,6 +1663,20 @@ fn release_line(store: AppStore) -> Option<String> {
 /// What the last exchange established, said so that "no update" and "could not tell" never sound
 /// alike.
 fn check_note(store: AppStore) -> String {
+    if cfg!(target_arch = "wasm32") {
+        if let Some(deployed) = store.web_page_version() {
+            if domain::web_page_update_available(domain::APP_VERSION, &deployed) {
+                return i18n::fill(
+                    "当前页面 v{} · 已部署新版 v{}",
+                    &[&domain::APP_VERSION, &deployed],
+                );
+            }
+            return i18n::fill(
+                "当前页面 v{} · 已部署版本 v{}",
+                &[&domain::APP_VERSION, &deployed],
+            );
+        }
+    }
     let status = store.update_status();
     let server_time = status.as_ref().map_or(0, |held| held.server_time);
     let age = status

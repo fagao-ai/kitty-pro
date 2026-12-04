@@ -130,7 +130,6 @@ dependencies = [
  "sysinfo",
  "sysproxy",
  "tokio",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2589,6 +2588,7 @@ dependencies = [
  "proxy-core",
  "serde",
  "serde_json",
+ "web-sys",
  "windows-registry",
 ]
 

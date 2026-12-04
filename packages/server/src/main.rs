@@ -19,7 +19,7 @@ mod routes;
 use axum::{
     extract::State,
     handler::Handler,
-    http::{header, StatusCode, Uri},
+    http::{header, HeaderValue, StatusCode, Uri},
     middleware,
     response::{Html, IntoResponse, Response},
     routing::get,
@@ -160,12 +160,16 @@ fn build_router(session: ControlSession, site: Arc<PathBuf>) -> Router {
     // URL and still pass everything except the asset test below. (Here the type
     // system happens to catch it too, because the shell needs the site state; the
     // trap is live for any router whose fallback shares the state type.)
+    let version_site = site.clone();
     let assets = ServeDir::new(site.as_ref().clone())
         .precompressed_br()
         .precompressed_gzip()
         .fallback(serve_shell.with_state(site));
 
-    let mut router = Router::new().merge(routes::router());
+    let mut router = Router::new().merge(routes::router()).route(
+        "/api/web/version",
+        get(move || web_page_version(version_site.clone())),
+    );
     // `--daemon`'s parent polls this to learn the listener is live. It exists only in
     // the child, where the token environment variable is set, and it answers before
     // any cookie exists — see the guard's note on readiness.
@@ -178,6 +182,38 @@ fn build_router(session: ControlSession, site: Arc<PathBuf>) -> Router {
             session,
             guard::control_session_guard,
         ))
+}
+
+/// Report the version of the page on disk, not the server binary's build.
+/// This lets an existing process serve replaced static assets and tell open tabs
+/// to reload without requiring the browser to fetch the GitHub release feed.
+async fn web_page_version(site: Arc<PathBuf>) -> Response {
+    let version = std::fs::read_to_string(site.join("kitty-pro-version.txt"))
+        .ok()
+        .map(|version| version.trim().to_owned())
+        .filter(|version| {
+            version.len() <= 64
+                && proxy_core::ReleaseVersion::parse(version).is_some()
+                && version
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b".+-".contains(&byte))
+        });
+    let (status, body) = match version {
+        Some(version) => (StatusCode::OK, serde_json::json!({ "version": version })),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": {
+                "code": api::ApiErrorCode::Update.as_str(),
+                "message": "网页版本未知：版本标记缺失或无效，请重新部署完整网页包"
+            }}),
+        ),
+    };
+    (
+        status,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        axum::Json(body),
+    )
+        .into_response()
 }
 
 /// Whether a path is a file that is genuinely missing rather than an app route.
@@ -253,13 +289,20 @@ fn resource_missing(path: &str) -> Response {
 #[cfg(test)]
 fn test_site() -> std::sync::Arc<std::path::PathBuf> {
     use std::fs;
-    let dir = std::env::temp_dir().join(format!("kitty-server-test-{}", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_SITE: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "kitty-server-test-{}-{}",
+        std::process::id(),
+        NEXT_SITE.fetch_add(1, Ordering::Relaxed)
+    ));
     fs::create_dir_all(dir.join("icons")).expect("a site directory");
     fs::write(
         dir.join("index.html"),
         "<!doctype html><title>Kitty Pro test shell</title>",
     )
     .expect("a shell");
+    fs::write(dir.join("kitty-pro-version.txt"), "9.8.7\n").expect("a page version");
     fs::write(dir.join("nsh.abc123.wasm"), b"\0asm fake").expect("an asset");
     fs::write(dir.join("icons/32.def456.png"), b"png-bytes").expect("an icon");
     std::sync::Arc::new(dir)
@@ -343,6 +386,85 @@ mod integration_tests {
             StatusCode::NOT_FOUND,
             "the route must be registered"
         );
+    }
+
+    #[tokio::test]
+    async fn the_page_version_is_read_from_the_deployed_site_without_caching() {
+        let response = router()
+            .oneshot(authorized(request(&Method::GET, "/api/web/version")))
+            .await
+            .expect("the route answers");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .expect("a readable body");
+        assert_eq!(body.as_ref(), br#"{"version":"9.8.7"}"#);
+    }
+
+    #[tokio::test]
+    async fn a_running_server_observes_a_redeployed_page_version() {
+        let site = Arc::new(std::env::temp_dir().join(format!(
+            "kitty-server-version-redeployment-{}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(site.as_ref()).expect("a deployment directory");
+        let router = build_router(ControlSession::for_test(TOKEN), site.clone());
+        for version in ["1.0.23", "1.0.24"] {
+            std::fs::write(site.join("kitty-pro-version.txt"), version)
+                .expect("a deployed page version");
+            let response = router
+                .clone()
+                .oneshot(authorized(request(&Method::GET, "/api/web/version")))
+                .await
+                .expect("the existing router answers");
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .expect("a readable version response");
+            let deployed: api::update::WebPageVersion =
+                serde_json::from_slice(&body).expect("a page version");
+            assert_eq!(deployed.version, version);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_page_version_route_keeps_the_control_session_guard() {
+        let (status, _) = send(request(&Method::GET, "/api/web/version")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_invalid_marker_never_becomes_the_server_version() {
+        let site = test_site();
+        for marker in [
+            None,
+            Some("garbage"),
+            Some("1.2.3.4"),
+            Some(""),
+            Some("1.0.24\nother"),
+        ] {
+            match marker {
+                Some(value) => std::fs::write(site.join("kitty-pro-version.txt"), value).unwrap(),
+                None => std::fs::remove_file(site.join("kitty-pro-version.txt")).unwrap(),
+            }
+            let response = build_router(ControlSession::for_test(TOKEN), site.clone())
+                .oneshot(authorized(request(&Method::GET, "/api/web/version")))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let body = axum::body::to_bytes(response.into_body(), 2048)
+                .await
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(value.get("version").is_none());
+            assert!(value["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("版本未知"));
+        }
     }
 
     #[tokio::test]

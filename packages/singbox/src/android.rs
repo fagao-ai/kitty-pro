@@ -10,6 +10,11 @@ use std::{ffi::c_char, path::PathBuf, ptr};
 
 const BRIDGE_CLASS: &str = "com.kitty.pro.KittyVpnBridge";
 const DNS_BRIDGE_CLASS: &str = "com.kitty.pro.AndroidDnsBridge";
+const UPDATE_BRIDGE_CLASS: &str = "com.kitty.pro.KittyUpdateBridge";
+
+/// The largest updater config asset this reads. It is a few hundred bytes of
+/// JSON; the cap only stops a corrupt or hostile asset from allocating freely.
+const MAX_UPDATE_CONFIG_BYTES: usize = 256 * 1024;
 
 /// Kept for the Kotlin `attach` call, but NSH 0.7 owns `ndk-context`.
 ///
@@ -176,6 +181,122 @@ pub fn files_dir() -> Result<PathBuf, CoreError> {
         let path = JString::from(path);
         env.get_string(&path)
             .map(|value| PathBuf::from(String::from(value)))
+            .map_err(jni_error)
+    })
+}
+
+/// The package name this process is installed under.
+///
+/// The updater config inside the APK names the release package; a coexist
+/// build installs under another name, and downloading the release APK there
+/// would install or replace a different app. The caller compares the two
+/// before offering the in-app install.
+pub fn package_name() -> Result<String, CoreError> {
+    with_env(|env, context| {
+        let name = env
+            .call_method(&context, "getPackageName", "()Ljava/lang/String;", &[])
+            .and_then(|value| value.l())
+            .map_err(jni_error)?;
+        let name = JString::from(name);
+        env.get_string(&name).map(String::from).map_err(jni_error)
+    })
+}
+
+/// The packaged app's own `nsh-updater.json`, read from the APK's assets.
+///
+/// `nsh package` writes it beside `app.json`; Android has no `resources/nsh`
+/// directory on disk, so the same asset tree is read through `AssetManager`.
+/// `None` when the asset is absent (a development run); a JVM or I/O failure is
+/// an error, and the caller treats either as "no in-app update configuration".
+pub fn read_update_config() -> Result<Option<Vec<u8>>, CoreError> {
+    with_env(|env, context| {
+        let result = (|| {
+            let assets = env
+                .call_method(
+                    &context,
+                    "getAssets",
+                    "()Landroid/content/res/AssetManager;",
+                    &[],
+                )
+                .and_then(|value| value.l())
+                .map_err(jni_error)?;
+            let name = env
+                .new_string("nsh/assets/nsh-updater.json")
+                .map_err(jni_error)?;
+            // `open` throws FileNotFoundException when the asset is absent; a pending
+            // exception is cleared and reported as None, not as a failed read.
+            let stream = match env.call_method(
+                &assets,
+                "open",
+                "(Ljava/lang/String;)Ljava/io/InputStream;",
+                &[JValue::Object(&name)],
+            ) {
+                Ok(value) => value.l().map_err(jni_error)?,
+                Err(_) => {
+                    if env.exception_check().unwrap_or(false) {
+                        let _ = env.exception_clear();
+                    }
+                    return Ok(None);
+                }
+            };
+            if stream.is_null() {
+                return Ok(None);
+            }
+            let buffer = env.new_byte_array(8192).map_err(jni_error)?;
+            let mut bytes: Vec<u8> = Vec::new();
+            loop {
+                let count = env
+                    .call_method(&stream, "read", "([B)I", &[JValue::Object(&buffer)])
+                    .and_then(|value| value.i())
+                    .map_err(jni_error)?;
+                if count <= 0 {
+                    break;
+                }
+                let count = count as usize;
+                if bytes.len() + count > MAX_UPDATE_CONFIG_BYTES {
+                    let _ = env.call_method(&stream, "close", "()V", &[]);
+                    return Err(CoreError::AndroidVpn("更新配置超过大小限制".to_string()));
+                }
+                let mut chunk = vec![0i8; count];
+                env.get_byte_array_region(&buffer, 0, &mut chunk)
+                    .map_err(jni_error)?;
+                bytes.extend(chunk.iter().map(|byte| *byte as u8));
+            }
+            let _ = env.call_method(&stream, "close", "()V", &[]);
+            Ok(Some(bytes))
+        })();
+        // A Java exception only exists in this thread's JNI environment. Returning
+        // with it pending would make the next call through `with_env` fail with an
+        // error that names this one, so clear it once the failure is in Rust.
+        if result.is_err() && env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        result
+    })
+}
+
+/// Hand a verified APK to Android's package installer.
+///
+/// Returns the bridge's status: `installed` once the system installer is showing,
+/// `settings` when the user must first allow installs from this app, or an
+/// `error: …` string. The Kotlin half owns the intent, the FileProvider URI and
+/// the unknown-sources settings screen, none of which the core can raise itself.
+pub fn launch_apk_installer(path: &str) -> Result<String, CoreError> {
+    with_env(|env, context| {
+        let bridge = load_class(env, &context, UPDATE_BRIDGE_CLASS)?;
+        let path = env.new_string(path).map_err(jni_error)?;
+        let value = env
+            .call_static_method(
+                &bridge,
+                "install",
+                "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&context), JValue::Object(&path)],
+            )
+            .and_then(|value| value.l())
+            .map_err(jni_error)?;
+        let value = JString::from(value);
+        env.get_string(&value)
+            .map(|value| value.into())
             .map_err(jni_error)
     })
 }

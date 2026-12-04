@@ -1,12 +1,12 @@
 <!--
-    The Windows MSI: installs the runner and the sing-box core beside it into
-    Program Files, adds a Start Menu shortcut, and upgrades in place over any
-    earlier build.
+    The Windows MSI: installs the runner, the sing-box core beside it, and the
+    update metadata that identifies the installed app into Program Files, adds
+    a Start Menu shortcut, and upgrades in place over any earlier build.
 
-    `wix build` fills in the two Source paths and the version; the release
-    workflow passes them as `-d` variables, read back out of the portable zip it
-    has already verified, so the installer can never carry a different pair of
-    files than the archive does.
+    `wix build` fills in the version and the Source paths; the release workflow
+    passes them as `-d` variables, read back out of the portable zip it has
+    already verified, so the installer can never carry different files than the
+    archive does.
 
     Build (WiX v5 as a dotnet tool, as the release workflow does; XML forbids
     a double hyphen in this comment, so the flags are spelled loosely here):
@@ -17,6 +17,9 @@
             -d AppVersion=1.0.16 \
             -d ExePath=path/to/Kitty Pro.exe \
             -d DllPath=path/to/kitty_singbox.dll \
+            -d AppMetadataPath=path/to/nsh/app.json \
+            -d UpdaterConfigPath=path/to/nsh/assets/nsh-updater.json \
+            -d MsiMarkerPath=path/to/scripts/windows/msi-installed.txt \
             -out Kitty-Pro-windows-x86_64.msi scripts/windows/kitty-pro.wxs
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
@@ -39,7 +42,11 @@
     <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="Kitty Pro" />
+      <Directory Id="INSTALLFOLDER" Name="Kitty Pro">
+        <Directory Id="KittyNshFolder" Name="nsh">
+          <Directory Id="KittyAssetsFolder" Name="assets" />
+        </Directory>
+      </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder">
       <Directory Id="KittyMenuFolder" Name="Kitty Pro" />
@@ -67,6 +74,22 @@
            so the pair must land side by side. -->
       <Component Directory="INSTALLFOLDER" Id="KittyCoreDll">
         <File Id="KittyDllFile" Source="$(var.DllPath)" />
+      </Component>
+      <!-- The updater only claims an app whose executable sits beside the same
+           app metadata and updater config it was packaged with. NSH reads both
+           from `nsh/` beside the executable, so the MSI has to put them there
+           rather than at the install root. Program Files is deliberately not
+           writable by the user: Windows installs the MSI instead of replacing
+           those files behind the installer's registry record. The marker file
+           is how the app tells this installation apart from a portable copy. -->
+      <Component Directory="INSTALLFOLDER" Id="KittyUpdaterResources">
+        <File Id="KittyMsiMarkerFile" Source="$(var.MsiMarkerPath)" KeyPath="yes" />
+      </Component>
+      <Component Directory="KittyNshFolder" Id="KittyAppMetadata">
+        <File Id="KittyAppMetadataFile" Source="$(var.AppMetadataPath)" KeyPath="yes" />
+      </Component>
+      <Component Directory="KittyAssetsFolder" Id="KittyUpdaterConfig">
+        <File Id="KittyUpdaterConfigFile" Source="$(var.UpdaterConfigPath)" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 

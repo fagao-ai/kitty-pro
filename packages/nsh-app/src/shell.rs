@@ -195,7 +195,9 @@ fn nav_count(store: AppStore, screen: Screen) -> Option<usize> {
 fn nav_mark(store: AppStore, screen: Screen) -> controls::NavMark {
     match nav_count(store, screen) {
         Some(count) => controls::NavMark::Count(count),
-        None if screen == Screen::Settings && store.update_is_actionable() => {
+        None if screen == Screen::Settings
+            && (store.update_is_actionable() || store.web_page_update_available()) =>
+        {
             controls::NavMark::Update
         }
         None => controls::NavMark::None,
@@ -434,7 +436,9 @@ fn tab_bar(store: AppStore) -> impl IntoElement {
 /// chip beside each — while the dot still has to reach a phone user, since that is the only way
 /// they learn an update is waiting without opening a page.
 fn tab_mark(store: AppStore, screen: Screen) -> controls::NavMark {
-    if screen == Screen::Settings && store.update_is_actionable() {
+    if screen == Screen::Settings
+        && (store.update_is_actionable() || store.web_page_update_available())
+    {
         controls::NavMark::Update
     } else {
         controls::NavMark::None

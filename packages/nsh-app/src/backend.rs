@@ -265,6 +265,20 @@ backend! {
     "POST" "/api/update/dismiss" => dismiss_app_update(version: String) -> api::update::UpdateSettings = api::update::dismiss_app_update;
 }
 
+/// Read the version stamped beside the web assets by the release workflow.
+pub async fn web_page_version() -> Result<api::update::WebPageVersion, ApiError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Ok(api::update::WebPageVersion {
+            version: crate::domain::APP_VERSION.to_owned(),
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        request("GET", "/api/web/version", serde_json::Value::Null).await
+    }
+}
+
 /// Install a downloaded update in place.
 ///
 /// Not in the table above: a browser cannot replace itself, and the self-hosted

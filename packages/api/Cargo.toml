@@ -16,11 +16,13 @@ sha2 = "0.10"
 singbox = { workspace = true }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 
-[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+# `nsh-updater`'s manifest/check/download half is pure Rust and runs on Android
+# too (the APK path reuses it); only its `install` module is desktop-gated inside
+# the crate. `sysproxy`/`sysinfo` stay desktop-only — the phone has neither.
+[target.'cfg(any(target_os = "android", target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 nsh-updater = "0.7.2"
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 sysproxy = { git = "https://github.com/clash-verge-rev/sysproxy-rs", branch = "main" }
 sysinfo = "0.38"
-
-[target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 

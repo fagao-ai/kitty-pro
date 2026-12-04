@@ -391,9 +391,20 @@ fi
 manifest_package="$(sed -n 's/.*package="\([^"]*\)".*/\1/p' "$bridge/AndroidManifest.xml" | head -1)"
 [[ "$manifest_package" == "$application_id" ]] ||
     die "AndroidManifest.xml packages $manifest_package but nsh.json says $application_id"
+# The FilesProvider authority is `<packageName>.files`, and aapt2 substitutes no
+# Gradle placeholder, so a coexist build rewrites it here alongside the package
+# rename below. `--rename-manifest-package` moves the package attribute but not
+# this string; without the rewrite the provider would claim the release app's
+# authority and the system installer could not read the downloaded APK.
+manifest_src="$bridge/AndroidManifest.xml"
+if [[ $package_id != "$application_id" ]]; then
+    manifest_src="$work/AndroidManifest.xml"
+    sed "s/android:authorities=\"$application_id.files\"/android:authorities=\"$package_id.files\"/" \
+        "$bridge/AndroidManifest.xml" >"$manifest_src"
+fi
 link_args=(link -o "$work/base.apk"
     -I "$android_jar"
-    --manifest "$bridge/AndroidManifest.xml"
+    --manifest "$manifest_src"
     -R "$work/res.zip"
     --java "$gen"
     --min-sdk-version "$ui_api"
@@ -465,6 +476,24 @@ mkdir -p "$stage/assets/nsh"
 if [[ -d "$work/nsh-x/assets" ]]; then
     cp -R "$work/nsh-x/assets/." "$stage/assets/"
 fi
+# The in-app updater reads this out of the APK's assets before it will offer an
+# install. A release without it looks perfectly healthy on the phone and can
+# only say "download from the release page", so fail the build instead of
+# publishing an APK that cannot update itself. `--skip-nsh` reuses a previous
+# package, which is why this is checked here rather than after `nsh package`.
+[[ -f "$stage/assets/nsh/assets/nsh-updater.json" ]] ||
+    die "the packaged APK carries no assets/nsh/assets/nsh-updater.json; the phone could not self-update"
+# `nsh package --id` changes the updater config's id as well as the packaged app's,
+# so a coexist build would otherwise carry its own id here and look updatable. The
+# release APK still installs as the release package, not over the coexist one; keep
+# the release id in the config so the runtime can refuse that mismatch.
+if [[ $package_id != "$application_id" ]]; then
+    updater_config="$stage/assets/nsh/assets/nsh-updater.json"
+    jq --arg id "$application_id" '.id = $id' "$updater_config" >"$updater_config.tmp"
+    mv "$updater_config.tmp" "$updater_config"
+fi
+[[ "$(jq -er '.id' "$stage/assets/nsh/assets/nsh-updater.json")" == "$application_id" ]] ||
+    die "the APK's updater config does not name the release package $application_id"
 
 # What the runtime reads at startup to learn which app it is hosting. Keep the
 # window block `nsh package` wrote beside it: NSH 0.7 builds the Android window

@@ -8,6 +8,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- The in-app updater hands a verified APK to Android's package installer;
+         without this Android 8+ refuses to offer "install unknown apps". -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- extractNativeLibs is on because the core runs in this process: the
          dynamic loader finds `libkitty_singbox.so`, which `libnsh.so` names in
@@ -82,5 +85,20 @@
             android:exported="false"
             android:launchMode="singleTop"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Serves the app's own files to the apps that open them. NSH's runtime
+             ships this provider and `FilesProvider.uriFor` builds URIs against
+             `<packageName>.files`, but `build-android.sh` links aapt2 with this
+             manifest rather than NSH's template, so the declaration has to live
+             here too. The in-app updater hands the downloaded APK to the system
+             installer through it (`KittyUpdateBridge`). The authority is the
+             release package's; a coexist build rewrites it in `build-android.sh`
+             alongside the manifest package rename, since aapt2 substitutes no
+             Gradle `${applicationId}` placeholder. -->
+        <provider
+            android:name="com.longbridge.nsh.FilesProvider"
+            android:authorities="com.kitty.pro.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

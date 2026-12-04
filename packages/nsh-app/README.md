@@ -372,6 +372,18 @@ check, this machine's actual system-proxy setting — and a write made from insi
 round-trips (`POST /api/profile`, read back, `profile.json` in the server's
 `KITTY_PROFILE_DIR`) with the session cookie attached. No console errors.
 
+The sync age on Settings reads `nsh_core::time::unix_ms()`, not
+`std::time::SystemTime::now()`: the latter panics on `wasm32-unknown-unknown` while
+mounting the card, so the page never reaches its update button. A headless test with
+a manual engine clock pins the time source. The traffic poll likewise uses NSH's
+monotonic clock rather than `std::time::Instant::now()`, which would abort a page
+that starts over an already-running core before it can check for an update.
+The Chrome E2E accepts `--site OLD_OUTPUT --upgrade-site NEW_OUTPUT`. It opens an old
+build, deploys a genuinely newer bundle, checks for the update from Settings, presses
+刷新到新版, and checks the running page version, changed Wasm URL, cleared prompt and
+saved profile after reloading. The separate GitHub release check is stubbed during
+this flow so a later server release cannot interfere with the page-update assertions.
+
 What this does *not* cover: the 测试连通 route is exercised against a server whose core is not
 running, and the suite still never starts a core, so `measure_node_latency` has no test on either
 arm. A page-driven connect has never been clicked.
@@ -381,7 +393,7 @@ arm. A page-driven connect has never been clicked.
 `scripts/build-android.sh` builds the APK. It is a shell script rather than a Gradle project
 because NSH already assembles APKs — `nsh package --target android` compiles this crate into
 `libnsh.so` and signs a package with `aapt2`, `zipalign` and `apksigner`, no Gradle in sight —
-and all that was missing was the three things that script cannot know about:
+and all that was missing was the things that script cannot know about:
 
 - **Our `VpnService`.** NSH's manifest template has one activity and no service, and its runtime
   is a prebuilt AAR whose manifest is pinned to `com.longbridge.nsh`, so there is no supported way
@@ -396,8 +408,17 @@ and all that was missing was the three things that script cannot know about:
 - **NSH's assets and `app.json`.** The final APK starts from `aapt2 link`'s output, which knows
   nothing about the theme's fonts or icons, and NSH 0.7 reads the window block out of
   `assets/nsh/app.json` before the Rust root runs. The script copies NSH's whole `assets/` tree
-  and keeps the generated `app.json`, replacing only its id. Dropping either leaves an APK that
-  installs and aborts in `Native_create`.
+  and keeps the generated `app.json`, replacing only its id. That tree also carries
+  `assets/nsh/assets/nsh-updater.json`, which the in-app updater needs before it will offer an
+  install; the script refuses to package an APK without it. Dropping any of these leaves an APK
+  that installs and either aborts in `Native_create` or can never update itself.
+- **A `content://` handle for the updater.** Android 7+ refuses a `file://` URI handed to another
+  app, and the system installer will not read the private file directly. NSH's runtime declares
+  `com.longbridge.nsh.FilesProvider`, but this manifest replaces NSH's, so the provider is declared
+  here under `<packageName>.files`; `KittyUpdateBridge` uses it to open the downloaded APK with
+  `application/vnd.android.package-archive`. It also checks `canRequestPackageInstalls()` on API
+  26+ and sends the user to the "install unknown apps" page before retrying. A coexist build
+  rewrites the authority in `build-android.sh`, because aapt2 substitutes no Gradle placeholder.
 
 A build can also install *beside* the release app: `scripts/build-android.sh --coexist` publishes
 it as `com.kitty.pro.test` with the label `Kitty Pro 测试`. The original APK failed with
@@ -407,7 +428,10 @@ signature no longer has to match. The Kotlin package and every `Java_com_kitty_p
 put: `aapt2 --rename-manifest-package` changes only the manifest package, and `nsh package --id`
 gives the generated runtime the same id. The two packages get separate data directories, so the
 test profile cannot overwrite the release one. `--package-id` and `--label` do the same for another
-identity.
+identity. `nsh package --id` also changes the id inside `nsh-updater.json`, so the build script
+rewrites that id back to the release package in a coexist APK. The app still compares the config
+with `getPackageName()` before offering an in-app install; a mismatch keeps the release-page link
+rather than downloading a release APK that would install beside the test build instead of over it.
 
 The app is the *same* Rust. `api`, `proxy-core` and `singbox` already carried 74
 `target_os = "android"` branches from the Dioxus mobile shell, and they compile unchanged;
@@ -777,18 +801,54 @@ card is usually not on screen when the launch check fails, so a notice would be 
 read it. 忽略这个版本 and the daily-check switch are both tested through to `update.json` and back
 after a relaunch, since a switch that does not survive a restart is decoration.
 
-The check names a release; the install path is separate. A packaged desktop app reads the
-`latest.json` published by `nsh update-manifest`, downloads the archive named for its platform,
-checks its size and SHA-256, and hands it to `nsh-updater`'s installer before restarting. The card
-only offers 下载并安装 when the running bundle has that updater configuration and its directory is
-writable. A browser, a phone, a development run and an install under a system-only directory keep
-the release-page link instead, as does 1.0.19, whose bundle predates `nsh-updater.json`. The
-installed 1.0.19 binary also contains no install path at all: the first release with this code
-still has to be installed by hand.
+The check names a release; the install path is separate. A packaged desktop app or a published
+Android APK reads the `latest.json` published by `nsh update-manifest`, downloads the package named
+for its platform, checks its size and SHA-256, and then hands an archive to `nsh-updater`'s
+installer before restarting, opens an MSI with Windows' installer handler so its UAC prompt and
+upgrade transaction stay in Windows' hands, or hands the APK to Android's package installer. A
+phone downloads the asset under the manifest's `android` key — injected by the release workflow,
+because `nsh update-manifest` only consumes the desktop archives — and `KittyUpdateBridge` opens it
+through `FilesProvider`'s `content://` URI with the package MIME type. On API 26+ the bridge first
+checks `canRequestPackageInstalls()` and sends the user to the "install unknown apps" page when the
+permission is still off, because an `ACTION_VIEW` there would otherwise fail with no explanation.
+The system installer owns the upgrade and preserves the app's data; nothing calls NSH's `quit`,
+which is a no-op on Android anyway.
 
-The waiting update also reaches the navigation, as it does in the original: once as a notice
+Windows keeps `windows-x86_64` for portable ZIP updates and adds
+`windows-x86_64-msi` for installer-owned updates, so the archive installer never
+receives an MSI. The MSI declares its resource directories in the directory tree
+and places each metadata file in its own directory's component.
+
+APK and MSI downloads are cached under a SHA-256 filename. A retry checks the file's
+size and hash again before skipping the network, so returning from Android's install
+permission screen reuses the verified APK. Partial downloads use separate staging files;
+only a completed, verified download is renamed into the cache. Startup and download
+checks remove updater-owned packages and partials older than 24 hours, preserving
+the selected package on a retry and leaving recent installers available to the system.
+
+The card only offers 下载并安装 when the running bundle has that updater configuration and its
+directory is writable — or when the MSI's marker file sits beside the executable, because that
+installation's files live in Program Files even though the MSI owns the upgrade, or when an
+Android build carries `assets/nsh/assets/nsh-updater.json`. A development run and 1.0.19, whose
+bundle predates `nsh-updater.json`, keep the release-page link instead. The installed 1.0.19 binary
+also contains no install path at all: the first release with this code still has to be installed by
+hand.
+
+The Web page has a separate update path because a browser cannot replace the process serving it.
+`bash scripts/build-web.sh` stamps the page version beside its static assets for both CI and local
+packages; a missing or invalid marker reports an unknown version and never falls back to the server
+binary's version. The running page checks
+`/api/web/version` at startup and every five minutes while automatic checks are enabled. If the
+server has newer page assets deployed, the Settings card announces the version and offers 刷新到新版;
+reloading fetches the new HTML and hashed assets while configuration stays on the server. This
+updates the browser page in place, not the Web server executable, which still needs a server-package
+deployment.
+
+The waiting app update also reaches the navigation, as it does in the original: once as a notice
 (发现新版本 v…, at most one per release — the daily re-check would otherwise repeat it every
-launch), and after that as a mark on 设置. `controls::NavMark` is one type covering the rail's two
+launch), and after that as a mark on 设置. On Web, a newer deployed page version sets the same
+mark in both the sidebar and the phone tab bar after its own version check, even though its notice
+and refresh action are separate from the release updater. `controls::NavMark` covers the rail's two
 trailing marks, the update dot and the count chips, because the original keeps them in one slot and
 they never appear together. The dot's meaning is carried by the button's *name*
 (`设置（有新版本可更新）`), not by its colour: a 7px circle says nothing to a reader, and a label on

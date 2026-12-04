@@ -20,8 +20,9 @@
 //! `nsh-updater.json` downloads the manifest's archive, verifies its size and
 //! SHA-256, replaces itself and restarts. An installation that predates that
 //! file - or runs where its directory is not writable - gets the release link
-//! instead. Phones and the browser keep the link: a store owns installation
-//! there.
+//! instead. Android downloads the release's APK, checks it the same way, and
+//! hands it to the system package installer, which owns the upgrade. The browser
+//! keeps the link: a page cannot replace the server that serves it.
 //!
 //! Requests go out from the app process, never from a browser, so a page served
 //! over LAN cannot be pointed at a third-party host by anything in a profile.
@@ -29,9 +30,16 @@
 use super::{api_err, ApiError, ApiErrorCode};
 use proxy_core::{select_asset, GitHubRelease, ReleaseTarget};
 use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "android", target_os = "windows", test))]
+mod installer_cache;
 // Only the throttle reads this, and the throttle exists only where a check can
 // reach GitHub: importing it unconditionally warns on the `wasm32` client.
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(
+    target_os = "android",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux"
+))]
 use nsh_updater::{Available, Config, Download};
 #[cfg(not(target_arch = "wasm32"))]
 use proxy_core::UPDATE_CHECK_INTERVAL_SECS;
@@ -55,13 +63,23 @@ const MAX_RELEASE_BYTES: usize = 1024 * 1024;
 
 /// An update manifest is small; the cap keeps a hostile redirect from making
 /// the app allocate freely.
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(
+    target_os = "android",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux"
+))]
 const MAX_UPDATE_MANIFEST_BYTES: usize = 256 * 1024;
 
 /// The largest archive this app will download. `nsh update-manifest` records the
 /// exact size, and [`Download`] enforces it; this is the fallback for a manifest
 /// that omits it.
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(
+    target_os = "android",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux"
+))]
 const MAX_UPDATE_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Settings the update card shows and edits.
@@ -103,6 +121,24 @@ pub enum AppUpdateState {
     Available,
     /// The last check failed.
     Failed,
+}
+
+/// Which updater path an app installation uses.
+///
+/// Most packaged desktop builds hand the verified archive to `nsh-updater`.
+/// A Windows MSI, however, owns the registry components and shortcut in
+/// `Program Files`; replacing those files behind the installer would leave
+/// Windows' own package record and the installed version out of step. Such an
+/// install therefore downloads and launches its signed MSI. Android is the same
+/// shape: the system package manager owns an app's installation, so the verified
+/// APK is handed to it rather than swapped in behind its back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppUpdateMechanism {
+    /// Replace the portable directory or app bundle in place.
+    Archive,
+    /// Download the package installer (a Windows MSI or an Android APK) and run it.
+    Package,
 }
 
 /// One release, reduced to what the card renders.
@@ -153,6 +189,10 @@ pub struct AppUpdateStatus {
     /// user can write.
     #[serde(default)]
     pub can_install: bool,
+    /// Which installer path `can_install` promises. Absent on older wire data,
+    /// unsupported targets and when no in-app install is available.
+    #[serde(default)]
+    pub mechanism: Option<AppUpdateMechanism>,
     /// Unix seconds on the machine that produced this answer.
     ///
     /// Ages are rendered from this rather than from the reader's own clock: a
@@ -168,7 +208,9 @@ pub struct AppUpdateStatus {
 #[serde(rename_all = "snake_case")]
 pub enum AppUpdateInstall {
     /// The new app is in place; the caller restarts into it.
-    Installed { version: String },
+    Archive { version: String },
+    /// A downloaded package installer is ready; the caller launches it and quits.
+    Package(AppUpdatePackageInstall),
     /// This installation cannot replace itself. `url` is where the user can get
     /// the release by hand, and `reason` says why.
     Manual {
@@ -178,6 +220,15 @@ pub enum AppUpdateInstall {
     },
     /// The update manifest has nothing newer than the running build.
     UpToDate,
+}
+
+/// Arguments of an installer-owned update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppUpdatePackageInstall {
+    /// The version the installer carries.
+    pub version: String,
+    /// Absolute path of the downloaded installer.
+    pub installer_path: String,
 }
 
 /// Arguments of [`check_app_update`].
@@ -191,10 +242,20 @@ pub struct AppUpdateRequest {
     pub force: bool,
 }
 
+/// Version of the browser page currently deployed beside the web server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebPageVersion {
+    pub version: String,
+}
+
 pub async fn load_update_settings() -> Result<UpdateSettings, ApiError> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         super::run_native_blocking("读取更新设置失败", || {
+            #[cfg(any(target_os = "android", target_os = "windows"))]
+            if let Ok(directory) = installer_directory() {
+                installer_cache::prune(&directory, None, std::time::SystemTime::now());
+            }
             read_state().map(|state| state.settings)
         })
         .await
@@ -252,6 +313,7 @@ pub async fn check_app_update(request: AppUpdateRequest) -> Result<AppUpdateStat
                 target: request.platform,
                 error: None,
                 can_install: false,
+                mechanism: None,
                 server_time: now,
             });
         };
@@ -300,16 +362,34 @@ pub async fn check_app_update(request: AppUpdateRequest) -> Result<AppUpdateStat
 /// Download and install a newer release in place.
 ///
 /// The check that fills the card reads GitHub's release API; this reads the
-/// package's own `latest.json`, verifies the archive's declared size and
-/// SHA-256, and hands the file to `nsh-updater`'s installer. They answer
-/// different questions: the card can name a release before its manifest exists,
-/// so a missing or older manifest is reported rather than guessed at.
+/// package's own `latest.json`, verifies the selected package's declared size and
+/// SHA-256, and hands the file to `nsh-updater`'s installer, Windows' MSI handler
+/// or Android's package installer. They answer different questions: the card can
+/// name a release before its manifest exists, so a missing or older manifest is
+/// reported rather than guessed at.
 pub async fn install_app_update() -> Result<AppUpdateInstall, ApiError> {
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[cfg(target_os = "android")]
+    {
+        install_apk_update().await
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if windows_install_uses_package() {
+            install_package_update().await
+        } else {
+            install_packaged_update().await
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         install_packaged_update().await
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux"
+    )))]
     {
         Err(api_err(
             ApiErrorCode::Update,
@@ -365,13 +445,151 @@ async fn install_packaged_update() -> Result<AppUpdateInstall, ApiError> {
     .await;
     let _ = std::fs::remove_file(&archive);
     installed?;
-    Ok(AppUpdateInstall::Installed {
+    Ok(AppUpdateInstall::Archive {
         version: available.version,
     })
 }
 
+/// Download the installer for an installation that owns package metadata.
+///
+/// This is the MSI path. A package's install directory is usually not writable
+/// by the user, which is why the normal in-place probe would fall back to the
+/// release page even though Windows can perform the upgrade safely. The MSI
+/// itself upgrades the earlier package and removes stale files it owns.
+#[cfg(target_os = "windows")]
+async fn install_package_update() -> Result<AppUpdateInstall, ApiError> {
+    let Some((config, _installation)) = update_installation() else {
+        return Ok(AppUpdateInstall::Manual {
+            version: None,
+            url: github_release_page(UPDATE_REPO),
+            reason: "当前安装没有应用内升级配置，请从发布页下载".to_owned(),
+        });
+    };
+
+    let Some(available) = check_available_update(&config).await? else {
+        return Ok(AppUpdateInstall::UpToDate);
+    };
+    if !available.url.ends_with(".msi") {
+        return Ok(AppUpdateInstall::Manual {
+            version: Some(available.version),
+            url: available.url,
+            reason: "更新清单没有提供 MSI 安装包，请从发布页下载".to_owned(),
+        });
+    }
+
+    let archive = download_update_file(&available).await?;
+    let installer_path = archive.display().to_string();
+    Ok(AppUpdateInstall::Package(AppUpdatePackageInstall {
+        version: available.version,
+        installer_path,
+    }))
+}
+
+/// Download the release's APK and hand it to Android's package installer.
+///
+/// The phone reuses `nsh-updater`'s manifest, signature and checksum half — the
+/// same `latest.json` the desktop reads — but not its file-replacement installer,
+/// which only the desktop targets compile. Android's package manager owns an
+/// app's installation, so the verified APK is downloaded into the app's private
+/// files directory and the system installer is asked to upgrade from it.
+#[cfg(target_os = "android")]
+async fn install_apk_update() -> Result<AppUpdateInstall, ApiError> {
+    let config = match android_update_config() {
+        Some(config) => config,
+        None => {
+            return Ok(AppUpdateInstall::Manual {
+                version: None,
+                url: github_release_page(UPDATE_REPO),
+                reason: "当前安装没有应用内升级配置，请从发布页下载".to_owned(),
+            });
+        }
+    };
+
+    let Some(available) = check_available_update(&config).await? else {
+        return Ok(AppUpdateInstall::UpToDate);
+    };
+    if !available.url.ends_with(".apk") {
+        return Ok(AppUpdateInstall::Manual {
+            version: Some(available.version),
+            url: available.url,
+            reason: "更新清单没有提供 APK 安装包，请从发布页下载".to_owned(),
+        });
+    }
+
+    let archive = download_update_file(&available).await?;
+    let installer_path = archive.display().to_string();
+    Ok(AppUpdateInstall::Package(AppUpdatePackageInstall {
+        version: available.version,
+        installer_path,
+    }))
+}
+
+/// Read the updater configuration `nsh package` wrote into the APK's assets.
+///
+/// Android has no `resources/nsh` directory on disk; the same asset tree is read
+/// through the JVM (see `singbox::android::read_update_config`). A development
+/// run, or an APK packaged before the app declared an updater, has no asset, and
+/// that is a manual update rather than an error.
+#[cfg(target_os = "android")]
+fn android_update_config() -> Option<Config> {
+    let bytes = singbox::android::read_update_config().ok()??;
+    let config = Config::parse(&bytes).ok()?;
+    // A coexist build carries the release APK's config but installs under
+    // another package name. Offering to download that APK would install a
+    // second app rather than upgrade this one, so treat it as unconfigurable
+    // and leave the release page to the user.
+    (singbox::android::package_name().ok()? == config.id).then_some(config)
+}
+
+/// Ask Android's package installer to open a downloaded APK.
+///
+/// Exposed through `api` so the interface crate never links the JNI bridge
+/// directly; returns the Kotlin bridge's status (`installed`, `settings` or
+/// `error: …`) for the caller to report.
+#[cfg(target_os = "android")]
+pub fn launch_apk_installer(path: &str) -> Result<String, ApiError> {
+    singbox::android::launch_apk_installer(path)
+        .map_err(|error| api_err(ApiErrorCode::Update, error.to_string()))
+}
+
+/// Fetch the release manifest and decide whether it offers this machine a newer
+/// version, verifying its signature when the configuration carries a key.
+///
+/// Shared by the MSI and APK paths: both read the same `latest.json` and differ
+/// only in what they do with the asset it names. `None` means the manifest has
+/// nothing newer than the running build.
+#[cfg(any(target_os = "android", target_os = "windows"))]
+async fn check_available_update(config: &Config) -> Result<Option<Available>, ApiError> {
+    let manifest = fetch_update_document(&config.manifest_url(), MAX_UPDATE_MANIFEST_BYTES).await?;
+    let signature = match config.signature_url() {
+        Some(url) => Some(fetch_update_document(&url, MAX_UPDATE_MANIFEST_BYTES).await?),
+        None => None,
+    };
+    config
+        .check(
+            &manifest,
+            signature.as_deref(),
+            &package_update_platform(&nsh_updater::platform()),
+        )
+        .map_err(|error| api_err(ApiErrorCode::Update, format!("更新清单不可用：{error}")))
+}
+
+#[cfg(any(target_os = "android", target_os = "windows", test))]
+fn package_update_platform(platform: &str) -> String {
+    if platform.starts_with("windows-") {
+        format!("{platform}-msi")
+    } else {
+        platform.to_owned()
+    }
+}
+
 /// Where a person installs by hand when the in-app path declines.
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(
+    target_os = "android",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux"
+))]
 fn github_release_page(repo: &str) -> String {
     format!("https://github.com/{repo}/releases/latest")
 }
@@ -442,7 +660,12 @@ fn update_installation_at(
 /// Fetch a manifest or its signature, with the same size cap as the release
 /// check. A 404 is the honest answer for a release whose manifest has not been
 /// published yet, so it is not folded into "up to date".
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(
+    target_os = "android",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux"
+))]
 async fn fetch_update_document(url: &str, max: usize) -> Result<Vec<u8>, ApiError> {
     let response = update_client()?
         .get(url)
@@ -516,7 +739,115 @@ async fn download_update_archive(
     written.map(|()| path)
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+/// Download a package installer without unpacking it. Signature checks remain
+/// the updater configuration's job; size is enforced as the archive download
+/// does, so a hostile manifest cannot make the app write freely.
+#[cfg(any(target_os = "android", target_os = "windows"))]
+async fn download_update_file(available: &Available) -> Result<std::path::PathBuf, ApiError> {
+    download_update_file_to(available, &installer_directory()?).await
+}
+
+#[cfg(any(target_os = "android", target_os = "windows", test))]
+async fn download_update_file_to(
+    available: &Available,
+    directory: &std::path::Path,
+) -> Result<std::path::PathBuf, ApiError> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    let Some(sha256) = available.sha256.as_deref() else {
+        return Err(api_err(ApiErrorCode::Update, "更新包缺少 SHA-256 校验"));
+    };
+    let suffix = available
+        .url
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, suffix)| suffix.to_ascii_lowercase())
+        .filter(|suffix| matches!(suffix.as_str(), "apk" | "msi"));
+    let Some(suffix) = suffix else {
+        return Err(api_err(ApiErrorCode::Update, "更新包不是可执行的安装程序"));
+    };
+    let path = installer_cache::package_path(directory, sha256, &suffix)
+        .ok_or_else(|| api_err(ApiErrorCode::Update, "更新包 SHA-256 无效"))?;
+    let cached = super::run_native_blocking("校验更新缓存失败", {
+        let directory = directory.to_path_buf();
+        let path = path.clone();
+        let sha256 = sha256.to_owned();
+        let size = available.size;
+        move || {
+            installer_cache::prune(&directory, Some(&path), std::time::SystemTime::now());
+            Ok(installer_cache::verified(&path, &sha256, size))
+        }
+    })
+    .await?;
+    if cached {
+        return Ok(path);
+    }
+    let _ = std::fs::remove_file(&path);
+    let response = update_client()?
+        .get(&available.url)
+        .send()
+        .await
+        .map_err(|error| api_err(ApiErrorCode::Update, format!("下载更新失败：{error}")))?;
+    let response = response
+        .error_for_status()
+        .map_err(|error| api_err(ApiErrorCode::Update, format!("下载更新失败：{error}")))?;
+    let mut nonce = [0; 8];
+    getrandom::fill(&mut nonce)
+        .map_err(|error| api_err(ApiErrorCode::Storage, error.to_string()))?;
+    let partial = directory.join(format!(
+        "kitty-pro-update-{}-{}.part",
+        std::process::id(),
+        u64::from_ne_bytes(nonce)
+    ));
+    let written = write_update_archive(response, &partial, sha256, available.size).await;
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written?;
+    if let Err(error) = std::fs::rename(&partial, &path) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(api_err(ApiErrorCode::Storage, error.to_string()));
+    }
+    Ok(path)
+}
+
+/// Where a downloaded installer is written.
+///
+/// On Android it must be the app's own `filesDir`: NSH's `FilesProvider` serves
+/// only the app's private directories, and the system installer reads the APK
+/// through a `content://` URI it grants. The desktop MSI path keeps the OS temp
+/// directory, which Windows' installer handler reads directly.
+#[cfg(any(target_os = "android", target_os = "windows"))]
+fn installer_directory() -> Result<std::path::PathBuf, ApiError> {
+    #[cfg(target_os = "android")]
+    {
+        let directory = singbox::android::files_dir()
+            .map_err(|error| api_err(ApiErrorCode::Storage, format!("无法确定更新目录：{error}")))?
+            .join("updates");
+        std::fs::create_dir_all(&directory).map_err(|error| {
+            api_err(ApiErrorCode::Storage, format!("创建更新目录失败：{error}"))
+        })?;
+        Ok(directory)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let directory = std::env::temp_dir().join("kitty-pro-updates");
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| api_err(ApiErrorCode::Storage, error.to_string()))?;
+        Ok(directory)
+    }
+}
+
+#[cfg(any(
+    target_os = "android",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux"
+))]
 async fn write_update_archive(
     mut response: reqwest::Response,
     path: &std::path::Path,
@@ -525,12 +856,16 @@ async fn write_update_archive(
 ) -> Result<(), ApiError> {
     use std::io::Write as _;
 
-    let mut file = std::fs::File::create(path).map_err(|error| {
-        api_err(
-            ApiErrorCode::Storage,
-            format!("创建更新临时文件失败：{error}"),
-        )
-    })?;
+    let mut file = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| {
+            api_err(
+                ApiErrorCode::Storage,
+                format!("创建更新临时文件失败：{error}"),
+            )
+        })?;
     let mut download = Download::new(sha256, size);
     let mut received = 0_u64;
     while let Some(chunk) = response
@@ -558,7 +893,12 @@ async fn write_update_archive(
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(
+    target_os = "android",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux"
+))]
 fn update_client() -> Result<reqwest::Client, ApiError> {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -645,6 +985,10 @@ fn status_for(
     } else {
         AppUpdateState::Idle
     };
+    // Resolved once: on Android this reads the packaged updater asset, and the
+    // status should not describe two different mechanisms if that read failed
+    // between the two calls.
+    let mechanism = install_mechanism(target);
     AppUpdateStatus {
         state: resolved,
         current_version: current_version.to_string(),
@@ -653,11 +997,12 @@ fn status_for(
         snoozed,
         target: target.label(),
         error,
-        // The request names the shell the person is using; only a desktop shell
-        // can replace itself. A browser talking to a packaged server must not
-        // inherit the server process's writable directory as an install offer.
-        can_install: target.kind == proxy_core::ReleaseKind::Desktop
-            && can_install_packaged_update(),
+        // Whether this installation has an in-app install path at all. A desktop
+        // archive needs a writable directory; an MSI or an APK does not, because
+        // the system installer owns the replacement. A browser talking to a
+        // packaged server must not inherit the server's directory as an offer.
+        can_install: mechanism.is_some(),
+        mechanism,
         // Stamped here: this function only exists on the native side, which is
         // the only side that has a clock.
         server_time: unix_now(),
@@ -678,6 +1023,55 @@ fn can_install_packaged_update() -> bool {
     {
         false
     }
+}
+
+/// Whether this machine should use a package installer rather than a
+/// filesystem replacement.
+#[cfg(not(target_arch = "wasm32"))]
+fn install_mechanism(target: &ReleaseTarget) -> Option<AppUpdateMechanism> {
+    match target.kind {
+        // The phone hands its APK to the system package installer, but only when
+        // the APK carries the updater configuration; a development run does not.
+        proxy_core::ReleaseKind::Android => {
+            #[cfg(target_os = "android")]
+            {
+                android_update_config().map(|_| AppUpdateMechanism::Package)
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                None
+            }
+        }
+        proxy_core::ReleaseKind::Desktop => {
+            #[cfg(target_os = "windows")]
+            {
+                // An MSI install owns registry components, so Windows performs the
+                // upgrade even though Program Files is not user-writable. The
+                // config still has to be present, which `update_installation` reads.
+                if windows_install_uses_package() && update_installation().is_some() {
+                    return Some(AppUpdateMechanism::Package);
+                }
+            }
+            can_install_packaged_update().then_some(AppUpdateMechanism::Archive)
+        }
+        // The browser cannot replace the server that serves it.
+        proxy_core::ReleaseKind::WebServer => None,
+    }
+}
+
+/// Whether the running Windows installation is the MSI's rather than a portable
+/// copy. `kitty-pro.wxs` installs the marker beside the executable; the
+/// uninstall registry is no help here, because Windows keys MSI entries by
+/// ProductCode and a stale entry would outlive the files it describes.
+#[cfg(target_os = "windows")]
+fn windows_install_uses_package() -> bool {
+    running_executable()
+        .and_then(|executable| {
+            executable
+                .parent()
+                .map(|directory| directory.join("msi-installed.txt"))
+        })
+        .is_some_and(|marker| marker.is_file())
 }
 
 /// Unix seconds on this machine, zero before the epoch.
@@ -1081,6 +1475,145 @@ mod tests {
         );
         assert_eq!(status.state, AppUpdateState::Available);
         assert_eq!(status.target, "桌面版 · linux · aarch64");
+    }
+
+    #[test]
+    fn the_manifest_models_a_package_installer_and_an_archive() {
+        let package = AppUpdateInstall::Package(AppUpdatePackageInstall {
+            version: "1.0.10".to_string(),
+            installer_path: r"C:\Users\me\AppData\Local\Temp\Kitty-Pro.msi".to_string(),
+        });
+
+        assert_eq!(
+            serde_json::to_value(&package).expect("package should serialize"),
+            serde_json::json!({
+                "package": {
+                    "version": "1.0.10",
+                    "installer_path": r"C:\Users\me\AppData\Local\Temp\Kitty-Pro.msi",
+                }
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<AppUpdateInstall>(serde_json::json!({
+                "archive": {"version": "1.0.10"}
+            }))
+            .expect("archive should deserialize"),
+            AppUpdateInstall::Archive {
+                version: "1.0.10".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn portable_windows_and_msi_installs_select_different_packages() {
+        let config = Config::parse(
+            br#"{
+            "id":"com.kitty.pro","version":"1.0.23","github":"fagao-ai/kitty-pro"
+        }"#,
+        )
+        .unwrap();
+        let manifest = br#"{
+            "id":"com.kitty.pro","version":"1.0.24",
+            "platforms":{
+                "windows-x86_64":{"url":"portable.zip"},
+                "windows-x86_64-msi":{"url":"installer.msi"},
+                "android":{"url":"release.apk"}
+            }
+        }"#;
+        let portable = config
+            .check(manifest, None, "windows-x86_64")
+            .unwrap()
+            .unwrap();
+        let msi = config
+            .check(manifest, None, &package_update_platform("windows-x86_64"))
+            .unwrap()
+            .unwrap();
+        let android = config
+            .check(manifest, None, &package_update_platform("android"))
+            .unwrap()
+            .unwrap();
+        assert!(portable.url.ends_with("portable.zip"));
+        assert!(msi.url.ends_with("installer.msi"));
+        assert!(android.url.ends_with("release.apk"));
+    }
+
+    #[tokio::test]
+    async fn a_verified_apk_retry_reuses_the_cache_without_a_network_request() {
+        use sha2::{Digest, Sha256};
+        let directory =
+            std::env::temp_dir().join(format!("kitty-apk-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let sha256 = format!("{:x}", Sha256::digest(b"verified apk"));
+        let path = installer_cache::package_path(&directory, &sha256, "apk").unwrap();
+        std::fs::write(&path, b"verified apk").unwrap();
+        let mut available = Available::default();
+        available.url = "http://127.0.0.1:1/unreachable.apk".to_owned();
+        available.sha256 = Some(sha256);
+        available.size = Some(12);
+        for _ in 0..2 {
+            assert_eq!(
+                download_update_file_to(&available, &directory)
+                    .await
+                    .unwrap(),
+                path
+            );
+        }
+        std::fs::write(&path, b"tampered apk").unwrap();
+        assert!(download_update_file_to(&available, &directory)
+            .await
+            .is_err());
+        assert!(!path.exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_verified_download_is_published_in_the_installer_cache() {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Write};
+        let directory =
+            std::env::temp_dir().join(format!("kitty-apk-download-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        for payload in [b"verified apk", b"tampered apk"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 4096];
+                let _ = stream.read(&mut request).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                )
+                .unwrap();
+                stream.write_all(payload).unwrap();
+            });
+            let sha256 = format!("{:x}", Sha256::digest(b"verified apk"));
+            let path = installer_cache::package_path(&directory, &sha256, "apk").unwrap();
+            let _ = std::fs::remove_file(&path);
+            let mut available = Available::default();
+            available.url = format!("http://{address}/update.apk");
+            available.sha256 = Some(sha256);
+            available.size = Some(12);
+            let result = download_update_file_to(&available, &directory).await;
+            server.join().unwrap();
+            if payload == b"verified apk" {
+                assert_eq!(result.unwrap(), path);
+                assert_eq!(std::fs::read(&path).unwrap(), payload);
+            } else {
+                assert!(result.is_err());
+                assert!(!path.exists());
+            }
+            assert!(std::fs::read_dir(&directory).unwrap().all(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    != Some("part")
+            }));
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
