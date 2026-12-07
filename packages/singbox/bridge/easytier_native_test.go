@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -166,3 +168,258 @@ func logOverlayRoutes(t *testing.T) {
 			easyTierIPv4FromUint32(route.IPv4Addr.Address.Addr), route.Cost)
 	}
 }
+
+// The read-ahead is why a single stream reaches the overlay's window instead of
+// one buffer per round trip, so the bookkeeping around it is pinned here: which
+// deadline is worth a cross-FFI call, and how a read reacts to a deadline and a
+// close while an operation is outstanding.
+
+func TestEasyTierArmedDeadlineSkipsUnchangedInstant(t *testing.T) {
+	var armed easyTierArmedDeadline
+	now := time.Now()
+	if !armed.shouldArm(now) {
+		t.Fatal("the first deadline must reach the core")
+	}
+	if armed.shouldArm(now) {
+		t.Fatal("re-arming the same instant crosses FFI for nothing")
+	}
+	if !armed.shouldArm(now.Add(time.Minute)) {
+		t.Fatal("a new deadline must reach the core")
+	}
+	// Clearing the deadline is a change of state, not a no-op: the core has to
+	// be told once, and only once.
+	if !armed.shouldArm(time.Time{}) {
+		t.Fatal("clearing the deadline must reach the core")
+	}
+	if armed.shouldArm(time.Time{}) {
+		t.Fatal("an unchanged clear must not reach the core")
+	}
+}
+
+func TestEasyTierArmedDeadlinePastInstantStillExpires(t *testing.T) {
+	// Skipping a repeat relies on the core's deadline being absolute, so a
+	// deadline already in the past has to behave the same the second time round.
+	var armed easyTierArmedDeadline
+	past := time.Now().Add(-time.Hour)
+	if !armed.shouldArm(past) {
+		t.Fatal("the first deadline must reach the core")
+	}
+	if armed.shouldArm(past) {
+		t.Fatal("re-sent, the same past instant cannot expire differently")
+	}
+	// An epoch-encoded instant must not be mistaken for "never armed": that
+	// would skip the call the first time and leave the operation waiting forever.
+	var fresh easyTierArmedDeadline
+	if !fresh.shouldArm(time.Unix(0, 0)) {
+		t.Fatal("a zero-encoded deadline would never be armed")
+	}
+}
+
+func TestEasyTierPacketConnKeepsDeadlineDirectionsSeparate(t *testing.T) {
+	conn := &easyTierNativePacketConn{closed: make(chan struct{})}
+	readDeadline := time.Now().Add(time.Minute)
+	writeDeadline := time.Now().Add(2 * time.Minute)
+
+	if err := conn.SetReadDeadline(readDeadline); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	if !conn.readDeadline.load().Equal(readDeadline) {
+		t.Fatal("read deadline was not recorded")
+	}
+	if !conn.writeDeadline.load().IsZero() {
+		t.Fatal("SetReadDeadline imposed a write deadline")
+	}
+
+	if err := conn.SetWriteDeadline(writeDeadline); err != nil {
+		t.Fatalf("set write deadline: %v", err)
+	}
+	if !conn.readDeadline.load().Equal(readDeadline) {
+		t.Fatal("SetWriteDeadline changed the read deadline")
+	}
+	if !conn.writeDeadline.load().Equal(writeDeadline) {
+		t.Fatal("write deadline was not recorded")
+	}
+}
+
+func TestEasyTierReadDeadlineWinsAndPreservesCompletion(t *testing.T) {
+	// A deadline follows net.Conn: once it has passed, Read reports the timeout
+	// even if a completion is already waiting. The bytes stay drained for the
+	// next Read, which is what lets a deadline bound the wait without losing
+	// data the overlay already read.
+	conn, read := newPipelineConn()
+	conn.readDeadline.store(time.Now().Add(-time.Second))
+	read.core.routeCompletion(read.session, read.id, easyTierCompletion{})
+
+	if _, err := conn.awaitReadLocked(); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected the expired deadline to win, got %v", err)
+	}
+	conn.readDeadline.store(time.Time{})
+	completion, err := conn.awaitReadLocked()
+	if err != nil {
+		t.Fatalf("renewed deadline lost the waiting completion: %v", err)
+	}
+	if completion.status != 0 {
+		t.Fatalf("unexpected completion status %d", completion.status)
+	}
+}
+
+func TestEasyTierReadPendingWaitsForRenewedDeadline(t *testing.T) {
+	conn := &easyTierNativeConn{
+		closed:  make(chan struct{}),
+		pending: []byte("abc"),
+		eof:     true,
+	}
+	conn.readDeadline.store(time.Now().Add(-time.Second))
+
+	buffer := make([]byte, 8)
+	if n, err := conn.Read(buffer); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expired deadline served buffered bytes: n=%d err=%v", n, err)
+	}
+	if string(conn.pending) != "abc" {
+		t.Fatalf("buffered bytes were consumed or changed: %q", conn.pending)
+	}
+
+	conn.readDeadline.store(time.Time{})
+	n, err := conn.Read(buffer)
+	if err != nil || n != 3 || string(buffer[:n]) != "abc" {
+		t.Fatalf("renewed deadline did not serve pending bytes: n=%d err=%v", n, err)
+	}
+}
+
+func TestEasyTierReadWakesOnClose(t *testing.T) {
+	conn, _ := newPipelineConn()
+	conn.readDeadline.store(time.Now().Add(time.Minute))
+	parked := make(chan error, 1)
+	go func() {
+		_, err := conn.awaitReadLocked()
+		parked <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(conn.closed)
+	select {
+	case err := <-parked:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("expected net.ErrClosed from a closed stream, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not wake a parked read")
+	}
+}
+
+func TestEasyTierSetReadDeadlineWakesParkedRead(t *testing.T) {
+	conn, _ := newPipelineConn()
+	conn.readDeadline.store(time.Now().Add(time.Minute))
+	parked := make(chan error, 1)
+	go func() {
+		_, err := conn.awaitReadLocked()
+		parked <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	conn.readDeadline.store(time.Now().Add(-time.Second))
+	select {
+	case err := <-parked:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("expected the renewed past deadline to wake the read, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SetReadDeadline did not wake a parked read")
+	}
+}
+
+func TestEasyTierReadDeadlineStillFires(t *testing.T) {
+	conn, _ := newPipelineConn()
+	conn.readDeadline.store(time.Now().Add(-time.Second))
+	if _, err := conn.awaitReadLocked(); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected a deadline error with nothing completed, got %v", err)
+	}
+	empty, _ := newPipelineConn()
+	empty.outstanding = nil
+	if _, err := empty.awaitReadLocked(); err == nil {
+		t.Fatal("waiting with no outstanding read must fail rather than block forever")
+	}
+}
+
+func TestEasyTierReadKeepsOneOperationOutstanding(t *testing.T) {
+	// One operation per stream is the whole ordering story. The core assigns
+	// bytes to a read when that read takes the stream's read lock, so two reads
+	// in flight can have their completions arrive in an order that does not
+	// match the order of the bytes they carry, and nothing in the ABI says which
+	// read won. So submitReadLocked must do nothing while one is pending.
+	conn, outstanding := newPipelineConn()
+	conn.core.waitMu.Lock()
+	registered := len(conn.core.waiters)
+	conn.core.waitMu.Unlock()
+
+	if err := conn.submitReadLocked(); err != nil {
+		t.Fatalf("an already-filled pipeline must be a no-op, not an error: %v", err)
+	}
+	if conn.outstanding != outstanding {
+		t.Fatal("a second read was submitted while one was outstanding")
+	}
+	conn.core.waitMu.Lock()
+	defer conn.core.waitMu.Unlock()
+	if len(conn.core.waiters) != registered {
+		t.Fatal("submitting a second read registered a new operation")
+	}
+}
+
+func TestEasyTierOldOperationCleanupKeepsNextSessionsWaiter(t *testing.T) {
+	// Operation ids restart at 1 in every session. A connection from the old
+	// session can release its last read after the replacement session has
+	// registered an operation with the same numeric id; cleanup must not delete
+	// that new waiter.
+	cases := map[string]func(*easyTierNativeConn){
+		"retire":  func(conn *easyTierNativeConn) { conn.releaseReadLocked() },
+		"abandon": func(conn *easyTierNativeConn) { conn.outstanding.abandon() },
+	}
+	for name, release := range cases {
+		t.Run(name, func(t *testing.T) {
+			conn, old := newPipelineConn()
+			old.core.failWaitersLocked()
+
+			next := &easyTierOperation{
+				core:    old.core,
+				session: old.session + 1,
+				id:      old.id,
+				done:    make(chan easyTierCompletion, 1),
+			}
+			old.core.waitMu.Lock()
+			old.core.waiters[next.key()] = next.done
+			old.core.waitMu.Unlock()
+
+			release(conn)
+
+			old.core.waitMu.Lock()
+			defer old.core.waitMu.Unlock()
+			if old.core.waiters[next.key()] != next.done {
+				t.Fatal("old session cleanup deleted the replacement session's waiter")
+			}
+		})
+	}
+}
+
+// newPipelineConn builds a connection with one outstanding read and no stream
+// behind it: enough state for the read bookkeeping these tests pin. Each helper
+// call gets its own routing table, so fake operation ids cannot collide with a
+// live core in another test.
+func newPipelineConn() (*easyTierNativeConn, *easyTierOperation) {
+	core := &easyTierNativeCore{
+		waiters: make(map[easyTierOperationKey]chan easyTierCompletion),
+	}
+	operation := &easyTierOperation{
+		core: core,
+		// Session 0 makes the C free/cancel helpers reject the operation
+		// harmlessly: tests must never touch a real data-plane session.
+		id:   nextPipelineOperationID.Add(1),
+		done: make(chan easyTierCompletion, 1),
+	}
+	conn := &easyTierNativeConn{
+		core:        core,
+		closed:      make(chan struct{}),
+		outstanding: operation,
+	}
+	core.waiters[operation.key()] = operation.done
+	return conn, operation
+}
+
+var nextPipelineOperationID atomic.Uint64

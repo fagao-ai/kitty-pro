@@ -466,7 +466,43 @@ on the physical network without a protect callback. The wasm guest through
 any more. The bridge gives it a
 private state directory beside `profile.json` (not Android's unreliable `UserCacheDir`), sends its
 control sockets through sing-box's dialer, and disables EasyTier's own TUN with
-`no_tun = true`. On the wasm engine, `wss://` peers ride a host-owned WebSocket tunnel: the published `easytier-go`
+`no_tun = true`.
+
+**The overlay's reads ask for more than one buffer, because one round trip per
+buffer is what made the overlay slower than the EasyTier app.** The data plane
+hands bytes over one operation at a time, so a Read that asked for the caller's
+32 KiB buffer capped a stream at 32 KiB per submit -> completion round trip, and
+sing-box fills a buffer by calling `Read` until it is full — the round trip count
+is the limit, not the copy. `easytier_native.go` now asks for
+`easyTierNativeReadSize` (64 KiB), keeps what the application has not taken, and
+submits the next burst *before* returning the current one, so the core reads while
+the application works and every other `Read` is served without crossing into Rust.
+Two things shape that design. Depth stays at one operation per stream: the core
+assigns bytes to a read when that read takes the stream's read lock, so two reads
+in flight can complete in an order that does not match the order of the bytes they
+carry, and nothing in the ABI says which read won — delivering by submission order
+would splice the stream. And the size stops at 64 KiB because a read buffers
+`max_len` twice over — the core allocates and reserves it per operation, and the
+stream needs a scratch array to receive it — so a stream holds 128 KiB while a read
+is outstanding, which already matches the 128 KiB receive window of the overlay's
+own smoltcp stack (`gateway/dataplane/stack.rs`) that a single stream is chasing.
+Buffering beyond the window buys nothing and is charged to every concurrent stream.
+An idle keep-alive connection keeps one pre-submitted read, so it holds the
+64 KiB result reservation until it reads again or closes; the 64 MiB session
+budget therefore admits about a thousand such streams, not thousands.
+The read deadline is enforced in Go rather than core-side because a core-side
+expiry drops the operation's result. Read still follows `net.Conn`: an expired
+deadline returns the timeout before taking a completion, and the bytes stay
+drained for the next Read after the deadline is renewed. `SetReadDeadline`
+closes a change channel that a parked Read selects on, so changing the deadline
+wakes it rather than waiting for the old instant. The write deadline is applied
+as soon as it is set — a Write already parked on a completion must observe it —
+and the armed cache makes only a changed instant cross into the core: the core's
+deadline is an absolute instant, so re-sending the unchanged one cost a
+cross-FFI call, the session's submit gate and a respawned timer on every chunk
+written. Waiter registrations are keyed by session and operation id, because ids
+restart at 1 on a reload and an old connection finishing a read must not delete
+the replacement session's waiter. On the wasm engine, `wss://` peers ride a host-owned WebSocket tunnel: the published `easytier-go`
 cannot open them (its core lacks the host-tunnel ABI), so the bridge vendors a fork under
 `packages/singbox/bridge/third_party/easytier-go` with a core rebuilt for
 `wasm-host-tunnel-outbound` and the tunnel imports implemented in Go; the TCP hop still goes
