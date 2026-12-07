@@ -1,17 +1,25 @@
 {
   "name": "Kitty Pro",
   "id": "com.kitty.pro",
-  "version": "1.0.23",
-  "build": 1000023,
-  "updater": { "github": "fagao-ai/kitty-pro" },
+  "version": "1.0.24",
+  "build": 1000024,
+  "updater": {
+    "github": "fagao-ai/kitty-pro"
+  },
   "rust": ".",
   "root": "App",
   "theme": "theme.json",
   "appearance": "system",
   "window": {
     "title": "Kitty Pro",
-    "defaultSize": { "width": 1280, "height": 840 },
-    "titleBar": { "style": "hidden", "height": 44 }
+    "defaultSize": {
+      "width": 1280,
+      "height": 840
+    },
+    "titleBar": {
+      "style": "hidden",
+      "height": 44
+    }
   },
   "icon": "assets/icon-1024.png"
 }
