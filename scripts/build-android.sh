@@ -24,6 +24,14 @@
 # runs ndk-glue, which is what would have done it), and an R generated from our
 # own resources rather than wry's.
 #
+# The manifest also carries what the in-app update needs and NSH's template has
+# no reason to: REQUEST_INSTALL_PACKAGES, the one-time permission an app needs
+# to hand a package to Android's installer, and the KittyFileProvider content
+# provider that carries the downloaded APK to that installer as a content:// URL.
+# A --coexist build installs beside the release app, where two apps may not
+# declare the same provider authority, so its manifest copy rewrites the
+# authority to the package being built.
+#
 # Everything here is compiled for real, and the result has been installed and
 # driven on an Android 15 emulator — connect through to a live tun0 included.
 # What has not been seen is a physical device, or the 32-bit ABI running at all:
@@ -391,9 +399,21 @@ fi
 manifest_package="$(sed -n 's/.*package="\([^"]*\)".*/\1/p' "$bridge/AndroidManifest.xml" | head -1)"
 [[ "$manifest_package" == "$application_id" ]] ||
     die "AndroidManifest.xml packages $manifest_package but nsh.json says $application_id"
+# The update installer's content provider is declared with the release package's
+# authority, and `--rename-manifest-package` rewrites only the package attribute.
+# A coexist build installs beside the release app, and two apps on one device may
+# not declare the same provider authority even when neither is exported, so the
+# authority is rewritten to the package actually being built — the same identity
+# the Kotlin bridge derives its URL from at runtime.
+manifest="$bridge/AndroidManifest.xml"
+if [[ "$manifest_package" != "$package_id" ]]; then
+    manifest="$work/AndroidManifest.xml"
+    sed "s/com\.kitty\.pro\.kittyfileprovider/$package_id.kittyfileprovider/" \
+        "$bridge/AndroidManifest.xml" >"$manifest"
+fi
 link_args=(link -o "$work/base.apk"
     -I "$android_jar"
-    --manifest "$bridge/AndroidManifest.xml"
+    --manifest "$manifest"
     -R "$work/res.zip"
     --java "$gen"
     --min-sdk-version "$ui_api"

@@ -2817,14 +2817,20 @@ impl AppStore {
     ///
     /// `remember_program` runs before the swap: after it the old executable is
     /// gone on Linux, and a restart that asked `current_exe()` again would start a
-    /// path that no longer exists.
+    /// path that no longer exists. A phone takes a different path — Android's own
+    /// installer installs the package, so there is nothing to swap and no restart
+    /// to run; the app keeps running until the user opens the new one.
     pub fn install_update(self) {
         if self.update_install_busy.get_untracked() || self.update_busy.get_untracked() {
             return;
         }
         self.update_install_busy.set(true);
         self.update_error.set(None);
-        nsh_core::restart::remember_program();
+        // Only a desktop replaces itself in place; a phone hands the package to
+        // the system installer and keeps running.
+        if !crate::domain::update_installs_through_system() {
+            nsh_core::restart::remember_program();
+        }
         self.work(async move {
             let result = backend::install_app_update().await;
             self.update_install_busy.set(false);
@@ -2833,6 +2839,14 @@ impl AppStore {
                     self.feedback
                         .success(i18n::fill("已安装 v{}，正在重启", &[&version]));
                     nsh_core::element::desktop::restart();
+                }
+                Ok(api::update::AppUpdateInstall::InstallerOpened { version }) => {
+                    // The system installer is up; whether the user confirms is
+                    // theirs, and the app stays as it is until they do.
+                    self.feedback.info(i18n::fill(
+                        "已打开系统安装器，安装 v{} 请在系统对话框中确认",
+                        &[&version],
+                    ));
                 }
                 Ok(api::update::AppUpdateInstall::Manual { reason, url, .. }) => {
                     self.update_error.set(Some(reason));

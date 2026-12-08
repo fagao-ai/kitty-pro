@@ -535,7 +535,7 @@ question the page and the search both ask, which is what keeps the search box fr
 control the page will not draw — the reason 接管方式 loses the words `tun`, `系统代理` and `权限`
 on a phone, where none of those three has a control any more.
 
-Three things about the Java half are worth knowing before touching it:
+Four things about the Java half are worth knowing before touching it:
 
 - **`ndk-context` belongs to NSH 0.7, not to the app.** Its Android host sets the application
   context when the first `NshView` is created, and `ndk-context` permits exactly one
@@ -549,6 +549,15 @@ Three things about the Java half are worth knowing before touching it:
   `KittyVpnPermissionActivity` is an invisible window that launches the system intent, owns the
   result, and starts the service. The config travels in its intent rather than in a static, so a
   process Android killed while the dialog was up resumes with it.
+- **The update installer is a content provider, not a library.** Android installs packages through
+  its own installer, so the phone's update path ends at handing a verified APK to that installer:
+  `KittyInstallBridge` mints a `content://` URL through `KittyFileProvider` — the platform's
+  `ContentProvider` base class, not androidx's `FileProvider`, because this APK is assembled with
+  aapt2 and d8 and has no dependency to resolve — and the installer reads the file through it. The
+  provider is read-only and scoped to the one subdirectory the download writes into; the bridge
+  checks `REQUEST_INSTALL_PACKAGES` first, because since Android 8 that one-time permission is the
+  difference between an installer dialog and a silent refusal, and the system shows no dialog of
+  its own for a missing one.
 - **Fonts need nothing.** The three woff2 faces `app_root()` embeds are unwrapped by
   `nsh_core::text::font_data` before any platform sees them (`core/mod.rs:1683`), so Android's
   `ttf_parser`, which cannot read woff2, is handed a TrueType collection it can.
@@ -817,10 +826,27 @@ The check names a release; the install path is separate. A packaged desktop app 
 `latest.json` published by `nsh update-manifest`, downloads the archive named for its platform,
 checks its size and SHA-256, and hands it to `nsh-updater`'s installer before restarting. The card
 only offers 下载并安装 when the running bundle has that updater configuration and its directory is
-writable. A browser, a phone, a development run and an install under a system-only directory keep
-the release-page link instead, as does 1.0.19, whose bundle predates `nsh-updater.json`. The
-installed 1.0.19 binary also contains no install path at all: the first release with this code
-still has to be installed by hand.
+writable. A browser, a development run and an install under a system-only directory keep the
+release-page link instead, as does 1.0.19, whose bundle predates `nsh-updater.json`. The installed
+1.0.19 binary also contains no install path at all: the first release with this code still has to
+be installed by hand.
+
+A phone takes its own path, because Android does not let an app install anything itself. The card
+offers 下载并安装 there too: the backend re-reads the release the check named, downloads its APK
+into the app's private `update-downloads` directory, checks the size the feed declared and the
+SHA-256 the release workflow publishes beside the package, and hands the file to Android's own
+installer through `KittyFileProvider` — a read-only content provider scoped to that one directory,
+because a `file://` URI cannot leave the app since Android 7. The system dialog is the user's to
+confirm, so the press ends at 已打开系统安装器 rather than a restart, and `remember_program` is
+skipped: there is no swap to remember. Two platform facts are handled in
+`packages/mobile/android/KittyInstallBridge.kt` rather than guessed at here: since Android 8 an
+app may only install packages with the one-time `REQUEST_INSTALL_PACKAGES` permission, which the
+bridge checks and names the setting for when it is missing; and a `--coexist` build installs beside
+the release app, where two apps may not declare the same provider authority, so the build script
+rewrites the authority to the package it is building and the bridge derives its URL from
+`packageName` at runtime. `domain::update_installs_through_system` is the one rule the card and the
+store read, for the reason `update_channel_label` gives: `cfg!` is fixed by the binary that runs
+the test.
 
 The waiting update also reaches the navigation, as it does in the original: once as a notice
 (发现新版本 v…, at most one per release — the daily re-check would otherwise repeat it every

@@ -8,6 +8,12 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- The in-app update hands the downloaded APK to Android's installer, and
+         since Android 8 an app may only install packages with this one-time
+         permission, which the user grants in system settings rather than in a
+         dialog. The install path checks for it and names the setting when it
+         is missing, because the system shows no dialog of its own. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- extractNativeLibs is on because the core runs in this process: the
          dynamic loader finds `libkitty_singbox.so`, which `libnsh.so` names in
@@ -82,5 +88,16 @@
             android:exported="false"
             android:launchMode="singleTop"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Hands the downloaded update APK to the system installer through a
+             `content://` URL: a `file://` URI cannot leave the app since
+             Android 7, and the installer is another process. Not exported and
+             read-only — KittyFileProvider refuses every write and every URI
+             outside the one subdirectory the download writes into. -->
+        <provider
+            android:name="com.kitty.pro.KittyFileProvider"
+            android:authorities="com.kitty.pro.kittyfileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

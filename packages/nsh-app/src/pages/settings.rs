@@ -1552,12 +1552,19 @@ fn update_badge(store: AppStore) -> &'static str {
 /// What the install action will do, or why it is not offered.
 fn install_note(store: AppStore) -> String {
     if store.update_install_busy() {
+        if domain::update_installs_through_system() {
+            return "正在下载更新包，完成后会打开系统安装器；订阅、规则和设置都会保留".to_owned();
+        }
         return "正在下载并安装，完成后会自动重启；订阅、规则和设置都会保留".to_owned();
     }
     if store.update_is_actionable() && !store.update_can_install() {
         return "当前安装不能应用内升级，请从发布页下载新版".to_owned();
     }
-    "下载完成后会自动重启；订阅、规则和设置都会保留".to_owned()
+    if domain::update_installs_through_system() {
+        "下载完成后会打开系统安装器，确认后自动安装；订阅、规则和设置都会保留".to_owned()
+    } else {
+        "下载完成后会自动重启；订阅、规则和设置都会保留".to_owned()
+    }
 }
 
 fn update_tint(store: AppStore) -> theme::Tint {

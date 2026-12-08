@@ -1480,6 +1480,20 @@ pub const fn process_rules_supported() -> bool {
     !cfg!(any(target_os = "android", target_os = "ios"))
 }
 
+/// Whether this build installs an update by handing the package to Android's own
+/// installer instead of replacing itself.
+///
+/// A desktop swaps its own files and restarts; a phone downloads the release's
+/// APK, verifies it, and opens the system installer, which is the only thing on
+/// Android that may install a package — so there is nothing to swap and no
+/// restart to run. The browser is neither: it keeps the release-page link.
+/// Named for the platform rather than for either caller, for the reason
+/// [`update_channel_label`] gives: `cfg!` is fixed by the binary that runs the
+/// test, so the rule lives here where a desktop test binary can drive it.
+pub const fn update_installs_through_system() -> bool {
+    cfg!(target_os = "android")
+}
+
 /// The core's version, or the words that say there isn't one.
 ///
 /// Shared by the about card and the diagnostic text so the two can never disagree about
@@ -3616,6 +3630,7 @@ mod update_tests {
                 prerelease: false,
                 asset: None,
                 asset_size: 0,
+                asset_url: None,
             }),
             last_check_at: 1_700_000_000,
             snoozed,
@@ -3624,6 +3639,19 @@ mod update_tests {
             can_install: true,
             server_time: 1_700_000_060,
         }
+    }
+
+    /// The platform rule the card and the store both read: a phone installs through
+    /// Android's own installer, a desktop replaces itself. Asserted against this
+    /// binary's own `cfg!` so a rename of the constant cannot leave the card and
+    /// the store disagreeing about which one they are.
+    #[test]
+    fn the_install_path_rule_matches_the_platform_it_names() {
+        assert_eq!(
+            update_installs_through_system(),
+            cfg!(target_os = "android"),
+            "the constant is the platform's answer, not a second opinion"
+        );
     }
 
     /// A check that has not answered yet and a check that answered "you are current" are

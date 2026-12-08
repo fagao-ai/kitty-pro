@@ -749,6 +749,20 @@ const ENGLISH: &[(&str, &str)] = &[
         "The update manifest has no installable version yet; opening the release page",
     ),
     ("浏览器端不能安装应用更新", "The browser build cannot install app updates"),
+    // The phone's install path: the package is verified and handed to Android's
+    // own installer, so the note names the system dialog rather than a restart.
+    (
+        "正在下载更新包，完成后会打开系统安装器；订阅、规则和设置都会保留",
+        "Downloading the update; the system installer opens when it finishes, with subscriptions, rules and settings kept",
+    ),
+    (
+        "下载完成后会打开系统安装器，确认后自动安装；订阅、规则和设置都会保留",
+        "The system installer opens when the download finishes; confirm it to install, with subscriptions, rules and settings kept",
+    ),
+    (
+        "已打开系统安装器，安装 v{} 请在系统对话框中确认",
+        "The system installer is open; confirm the v{} update in the system dialog",
+    ),
     ("已切换到 {}", "Switched to {}"),
     ("已删除 {}", "Deleted {}"),
     ("已删除 {}，重新连接后生效", "Deleted {}; applies after reconnecting"),

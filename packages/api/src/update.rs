@@ -20,8 +20,15 @@
 //! `nsh-updater.json` downloads the manifest's archive, verifies its size and
 //! SHA-256, replaces itself and restarts. An installation that predates that
 //! file - or runs where its directory is not writable - gets the release link
-//! instead. Phones and the browser keep the link: a store owns installation
-//! there.
+//! instead.
+//!
+//! A phone takes a different path because the operating system insists on one:
+//! Android installs packages through its own installer, never through the app
+//! that downloaded them. The app downloads the release's APK into its private
+//! files directory, verifies its size and SHA-256, and hands the file to the
+//! system installer through a content provider ([`KittyInstallBridge`]); the
+//! user confirms in the system dialog. A browser keeps the release link: a
+//! store, or a person, owns installation there.
 //!
 //! Requests go out from the app process, never from a browser, so a page served
 //! over LAN cannot be pointed at a third-party host by anything in a profile.
@@ -63,6 +70,13 @@ const MAX_UPDATE_MANIFEST_BYTES: usize = 256 * 1024;
 /// that omits it.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 const MAX_UPDATE_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// The largest APK this app will download on a phone. The release workflow's
+/// fat APK (both ARM ABIs, stripped core) is in the tens of megabytes; the cap
+/// only exists so a hostile or misconfigured redirect cannot make the app
+/// allocate freely, and it is far above anything a real build weighs.
+#[cfg(target_os = "android")]
+const MAX_ANDROID_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Settings the update card shows and edits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +142,11 @@ pub struct AppRelease {
     pub asset: Option<String>,
     #[serde(default)]
     pub asset_size: u64,
+    /// Where `asset` downloads from. Kept so a phone's install path can fetch
+    /// the very file the check named; a desktop's updater reads its own manifest
+    /// and never looks at this.
+    #[serde(default)]
+    pub asset_url: Option<String>,
 }
 
 /// Everything the update card needs, in one read.
@@ -178,6 +197,10 @@ pub enum AppUpdateInstall {
     },
     /// The update manifest has nothing newer than the running build.
     UpToDate,
+    /// A phone handed the verified APK to Android's own installer. Nothing is
+    /// installed yet: the user confirms in the system dialog, and the new app
+    /// starts from the launcher. The shell must not restart into the old build.
+    InstallerOpened { version: String },
 }
 
 /// Arguments of [`check_app_update`].
@@ -297,19 +320,29 @@ pub async fn check_app_update(request: AppUpdateRequest) -> Result<AppUpdateStat
     }
 }
 
-/// Download and install a newer release in place.
+/// Download and install a newer release.
 ///
-/// The check that fills the card reads GitHub's release API; this reads the
-/// package's own `latest.json`, verifies the archive's declared size and
-/// SHA-256, and hands the file to `nsh-updater`'s installer. They answer
-/// different questions: the card can name a release before its manifest exists,
-/// so a missing or older manifest is reported rather than guessed at.
+/// On a desktop this reads the package's own `latest.json`, verifies the
+/// archive's declared size and SHA-256, and hands the file to `nsh-updater`'s
+/// installer. On a phone it reads the release's APK asset instead - a phone
+/// build has no `nsh-updater.json`, and Android's own installer is the only
+/// path to installing one anyway - verifies the same two facts, and opens the
+/// system installer with the file. They answer different questions from the
+/// check that fills the card: the card can name a release before its manifest
+/// exists, so a missing or older manifest is reported rather than guessed at.
 pub async fn install_app_update() -> Result<AppUpdateInstall, ApiError> {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
         install_packaged_update().await
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        install_android_update().await
+    }
+    #[cfg(all(
+        not(target_os = "android"),
+        not(any(target_os = "macos", target_os = "windows", target_os = "linux"))
+    ))]
     {
         Err(api_err(
             ApiErrorCode::Update,
@@ -367,6 +400,86 @@ async fn install_packaged_update() -> Result<AppUpdateInstall, ApiError> {
     installed?;
     Ok(AppUpdateInstall::Installed {
         version: available.version,
+    })
+}
+
+/// A phone's install: download the release's APK and let Android's installer
+/// offer it to the user.
+///
+/// The desktop path reads `nsh-updater`'s manifest; a phone build has none, and
+/// could not use one - Android installs packages through its own installer, so
+/// the most an app may do is verify the file and hand it over. The release the
+/// check already named is therefore the authority here: its asset is re-fetched
+/// from the release payload rather than from a manifest, and the same size and
+/// SHA-256 rules apply to what arrives.
+#[cfg(target_os = "android")]
+async fn install_android_update() -> Result<AppUpdateInstall, ApiError> {
+    // The remembered release is what the card names and what 下载并安装 was
+    // pressed for; the state file is re-read rather than trusted from the
+    // caller so a client cannot point the download at an asset of its choosing.
+    let state = super::run_native_blocking("读取更新状态失败", read_state).await?;
+    let Some(release) = state.latest else {
+        return Err(api_err(
+            ApiErrorCode::Update,
+            "还没有检查到可用的更新，请先检查更新",
+        ));
+    };
+    let Some(asset_name) = release.asset.as_deref() else {
+        return Ok(AppUpdateInstall::Manual {
+            version: Some(release.version),
+            url: release.url,
+            reason: "这个版本没有提供可直接安装的更新包，请从发布页下载".to_owned(),
+        });
+    };
+    // The remembered URL is re-checked against the feed's own asset list before
+    // anything is fetched: the state file is this app's own, but a stale one
+    // should not send a download somewhere the release no longer publishes.
+    let target = ReleaseTarget::detect("Mobile").expect("a phone is an updatable target");
+    let latest = fetch_release(&target)
+        .await?
+        .ok_or_else(|| api_err(ApiErrorCode::Update, "更新源上没有可用的发布，请稍后再试"))?;
+    if !proxy_core::is_newer_version(env!("CARGO_PKG_VERSION"), &latest.version) {
+        return Ok(AppUpdateInstall::UpToDate);
+    }
+    // The fresh payload's URL, only when it is the same asset the check named:
+    // a newer release that renamed or dropped the package must not be installed
+    // under the old release's name.
+    let Some(url) = latest
+        .asset_url
+        .as_deref()
+        .filter(|_| latest.asset.as_deref() == Some(asset_name))
+        .map(str::to_owned)
+    else {
+        return Ok(AppUpdateInstall::Manual {
+            version: Some(latest.version),
+            url: latest.url,
+            reason: "这个版本没有提供可直接安装的更新包，请从发布页下载".to_owned(),
+        });
+    };
+    let size = latest.asset_size;
+
+    // The SHA-256 the release workflow publishes beside the APK is the whole
+    // point of verifying: the feed is TLS-authenticated but the file is what a
+    // user's device installs, and a checksum published next to it turns a
+    // compromised mirror into a failed check instead of a silent install.
+    let expected = fetch_asset_sha256(&url).await?;
+    let path = download_android_update(&url, &expected, size).await?;
+
+    let install_path = path.clone();
+    let launched = super::run_native_blocking("打开系统安装器失败", move || {
+        singbox::android::install_apk(&install_path)
+            .map_err(|error| api_err(ApiErrorCode::Update, format!("打开系统安装器失败：{error}")))
+    })
+    .await;
+    // The file is deliberately left in place. `startActivity` only *starts* the
+    // installer; the installer is another process that reads the package through
+    // the content provider afterwards, so deleting the file here would pull it
+    // out from under a reader that has not opened it yet — which is exactly the
+    // 「解析软件包时出现问题」 this used to produce. Stale packages are cleaned
+    // up at the start of the next download instead, where the name is known.
+    launched?;
+    Ok(AppUpdateInstall::InstallerOpened {
+        version: latest.version,
     })
 }
 
@@ -569,6 +682,205 @@ fn update_client() -> Result<reqwest::Client, ApiError> {
         .map_err(|error| api_err(ApiErrorCode::Update, error.to_string()))
 }
 
+/// Fetch the `.sha256` document the release workflow publishes beside an asset.
+///
+/// The workflow writes one checksum file per package (`<asset>.sha256`, a bare
+/// hex digest), so the URL is the asset's with `.sha256` appended. A release
+/// without one is refused rather than installed unverified: the whole point of
+/// this path is that the file a phone installs is checked before the system
+/// installer sees it.
+#[cfg(target_os = "android")]
+async fn fetch_asset_sha256(asset_url: &str) -> Result<String, ApiError> {
+    let body = fetch_asset_text(&format!("{asset_url}.sha256")).await?;
+    parse_asset_sha256(&body)
+}
+
+/// Read the hex digest out of a `.sha256` document.
+///
+/// `sha256sum`-style output is `<digest>  <name>`, and a hand-uploaded file may
+/// be the bare digest; both are accepted, anything else is not. The digest is
+/// compared lower-cased by [`constant_time_eq_hex`], so the case here does not
+/// matter — but its length and its characters do.
+///
+/// Compiled wherever its tests run, not only on the platform that installs:
+/// the rules are the phone's, but a desktop test binary can drive them without
+/// one, and `cfg(target_os)` would hide the coverage exactly where it is cheap.
+#[cfg(any(target_os = "android", test))]
+fn parse_asset_sha256(body: &str) -> Result<String, ApiError> {
+    let token = body
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| api_err(ApiErrorCode::Update, "更新包的校验文件是空的"))?;
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(api_err(ApiErrorCode::Update, "更新包的校验值格式不正确"));
+    }
+    Ok(token.to_ascii_lowercase())
+}
+
+/// Fetch a small text document from a release asset, with the same size cap as
+/// the release check.
+#[cfg(target_os = "android")]
+async fn fetch_asset_text(url: &str) -> Result<String, ApiError> {
+    let response = android_update_client()?
+        .get(url)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|error| api_err(ApiErrorCode::Update, format!("读取更新包校验失败：{error}")))?;
+    let response = response
+        .error_for_status()
+        .map_err(|error| api_err(ApiErrorCode::Update, format!("读取更新包校验失败：{error}")))?;
+    if response
+        .content_length()
+        .is_some_and(|size| size > MAX_RELEASE_BYTES as u64)
+    {
+        return Err(api_err(ApiErrorCode::Update, "更新包校验超过大小限制"));
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| api_err(ApiErrorCode::Update, format!("读取更新包校验失败：{error}")))?;
+    if bytes.len() > MAX_RELEASE_BYTES {
+        return Err(api_err(ApiErrorCode::Update, "更新包校验超过大小限制"));
+    }
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| api_err(ApiErrorCode::Update, "更新包校验不是文本"))
+}
+
+/// Download the APK to the app's private files directory, checking its size and
+/// SHA-256 as it arrives.
+///
+/// The same rules as the desktop archive, with two phone differences: the cap
+/// is the APK's own, and the file lands where `KittyInstallBridge` can hand it
+/// to the system installer through a content provider — the app's private
+/// files directory, which no other app can read. A failed download or check
+/// removes the file instead of leaving a half-written package behind.
+#[cfg(target_os = "android")]
+async fn download_android_update(
+    url: &str,
+    sha256: &str,
+    size: u64,
+) -> Result<std::path::PathBuf, ApiError> {
+    use sha2::Digest as _;
+    use std::io::Write as _;
+
+    let response = android_update_client()?
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| api_err(ApiErrorCode::Update, format!("下载更新失败：{error}")))?;
+    let mut response = response
+        .error_for_status()
+        .map_err(|error| api_err(ApiErrorCode::Update, format!("下载更新失败：{error}")))?;
+    if let (Some(expected), Some(actual)) = ((size > 0).then_some(size), response.content_length())
+    {
+        if expected != actual {
+            return Err(api_err(
+                ApiErrorCode::Update,
+                format!("更新包大小不符：发布页为 {expected} 字节，服务端为 {actual} 字节"),
+            ));
+        }
+    }
+    // The subdirectory `KittyInstallBridge`'s content provider exposes: the
+    // files directory itself is never shared, only the folder the download
+    // writes into, so a content URL can name nothing else.
+    let directory = singbox::android::files_dir()
+        .map_err(|error| api_err(ApiErrorCode::Storage, format!("无法确定更新目录：{error}")))?
+        .join("update-downloads");
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| api_err(ApiErrorCode::Storage, format!("创建更新目录失败：{error}")))?;
+    let path = directory.join(format!("kitty-pro-update-{}.apk", std::process::id()));
+    // A package left behind by an earlier hand-off is removed here rather than
+    // after the installer starts: the installer reads this directory through the
+    // content provider, so the only safe moment to clear it is before a new
+    // download begins, when no installer is mid-read.
+    if let Ok(entries) = std::fs::read_dir(&directory) {
+        for entry in entries.flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let mut file = std::fs::File::create(&path)
+        .map_err(|error| api_err(ApiErrorCode::Storage, format!("创建更新文件失败：{error}")))?;
+    let mut digest = sha2::Sha256::new();
+    let mut received = 0_u64;
+    let written = async {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| api_err(ApiErrorCode::Update, format!("下载更新失败：{error}")))?
+        {
+            received = received.saturating_add(chunk.len() as u64);
+            if received > MAX_ANDROID_UPDATE_BYTES {
+                return Err(api_err(ApiErrorCode::Update, "更新包超过大小限制"));
+            }
+            digest.update(&chunk);
+            file.write_all(&chunk).map_err(|error| {
+                api_err(ApiErrorCode::Storage, format!("写入更新包失败：{error}"))
+            })?;
+        }
+        let actual = hex_lower(&digest.finalize());
+        if !constant_time_eq_hex(&actual, sha256) {
+            return Err(api_err(
+                ApiErrorCode::Update,
+                "更新包校验失败：SHA-256 与发布页不符",
+            ));
+        }
+        file.flush()
+            .map_err(|error| api_err(ApiErrorCode::Storage, format!("写入更新包失败：{error}")))?;
+        file.sync_all()
+            .map_err(|error| api_err(ApiErrorCode::Storage, format!("写入更新包失败：{error}")))?;
+        Ok(())
+    }
+    .await;
+    if written.is_err() {
+        let _ = std::fs::remove_file(&path);
+    }
+    written?;
+    Ok(path)
+}
+
+/// Lower-case hex of a digest.
+#[cfg(any(target_os = "android", test))]
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Compare two hex digests without an early exit.
+///
+/// The comparison is of two documents the same trust boundary produced — the
+/// digest beside the package and the digest of what arrived — so timing side
+/// channels are not the threat here; the point is only that a mismatch is
+/// reported as a mismatch and never as a partial match.
+#[cfg(any(target_os = "android", test))]
+fn constant_time_eq_hex(actual: &str, expected: &str) -> bool {
+    if actual.len() != expected.len() {
+        return false;
+    }
+    actual
+        .bytes()
+        .zip(expected.bytes())
+        .fold(0_u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
+/// The client the phone's install path downloads with.
+#[cfg(target_os = "android")]
+fn android_update_client() -> Result<reqwest::Client, ApiError> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(10 * 60))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .user_agent("kitty-pro-updater")
+        .build()
+        .map_err(|error| api_err(ApiErrorCode::Update, error.to_string()))
+}
+
 /// Stop presenting one version as an update until a newer release appears.
 pub async fn dismiss_app_update(version: String) -> Result<UpdateSettings, ApiError> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -653,11 +965,17 @@ fn status_for(
         snoozed,
         target: target.label(),
         error,
-        // The request names the shell the person is using; only a desktop shell
-        // can replace itself. A browser talking to a packaged server must not
-        // inherit the server process's writable directory as an install offer.
-        can_install: target.kind == proxy_core::ReleaseKind::Desktop
-            && can_install_packaged_update(),
+        // The request names the shell the person is using; only a shell that can
+        // act on an update is offered one. A desktop replaces itself in place; a
+        // phone downloads the package and hands it to Android's installer, which
+        // needs no writable directory and no packaged configuration. A browser
+        // talking to a packaged server must not inherit the server process's
+        // install path as an offer of its own.
+        can_install: match target.kind {
+            proxy_core::ReleaseKind::Desktop => can_install_packaged_update(),
+            proxy_core::ReleaseKind::Android => true,
+            proxy_core::ReleaseKind::WebServer => false,
+        },
         // Stamped here: this function only exists on the native side, which is
         // the only side that has a clock.
         server_time: unix_now(),
@@ -769,6 +1087,7 @@ fn release_for(release: &GitHubRelease, target: &ReleaseTarget) -> Option<AppRel
         prerelease: release.prerelease,
         asset: asset.map(|asset| asset.name.clone()),
         asset_size: asset.map(|asset| asset.size).unwrap_or_default(),
+        asset_url: asset.map(|asset| asset.browser_download_url.clone()),
     })
 }
 
@@ -1042,6 +1361,35 @@ mod tests {
         assert_eq!(status.state, AppUpdateState::UpToDate);
     }
 
+    /// A phone is offered the install press even though it cannot replace itself:
+    /// its path downloads the verified APK and hands it to Android's installer,
+    /// which needs neither a packaged configuration nor a writable directory. The
+    /// browser, by contrast, must never inherit the server's install path.
+    #[test]
+    fn a_phone_is_offered_the_install_press_and_a_browser_is_not() {
+        let release = release("v1.0.9", &["Kitty-Pro-arm64-v8a.apk"]);
+        let phone = target(ReleaseKind::Android, "android", "aarch64");
+        let app = release_for(&release, &phone).expect("release should be usable");
+        let status = status_for(
+            &phone,
+            "1.0.8",
+            &UpdateState {
+                latest: Some(app),
+                ..UpdateState::default()
+            },
+            None,
+        );
+        assert_eq!(status.state, AppUpdateState::Available);
+        assert!(
+            status.can_install,
+            "a phone downloads and hands the package to the system installer"
+        );
+
+        let web = target(ReleaseKind::WebServer, "linux", "x86_64");
+        let status = status_for(&web, "1.0.8", &UpdateState::default(), None);
+        assert!(!status.can_install, "a browser is not an installation");
+    }
+
     #[test]
     fn upgrading_the_app_clears_a_cached_prompt_without_a_new_check() {
         let release = release("v1.0.9", &["KittyPro_1.0.9_aarch64.dmg"]);
@@ -1225,6 +1573,7 @@ mod tests {
                 prerelease: false,
                 asset: Some("KittyPro_1.0.9_aarch64.dmg".to_string()),
                 asset_size: 7,
+                asset_url: Some("https://download.example/KittyPro_1.0.9_aarch64.dmg".to_string()),
             }),
             snoozed_version: String::new(),
         };
@@ -1268,6 +1617,68 @@ mod tests {
                 .expect("settings should decode");
         assert!(!restored.auto_check);
         assert_eq!(restored.last_check_at, 9);
+    }
+}
+
+/// The phone install path's pure rules: the digest document's shape, and the
+/// comparison the download makes against it. Both run on every platform's test
+/// binary — the rules are the same whatever the build targets — while the code
+/// that uses them is Android-only.
+#[cfg(test)]
+mod android_install_tests {
+    use super::*;
+
+    /// `sha256sum` writes `<digest>  <name>`; a hand-uploaded file may be the
+    /// bare digest. Both are the accepted shape, and anything else — a wrong
+    /// length, a non-hex character, an empty document — is refused rather than
+    /// installed unverified.
+    #[test]
+    fn a_checksum_document_is_a_digest_and_only_a_digest() {
+        let digest = "a".repeat(64);
+        assert_eq!(
+            parse_asset_sha256(&format!("{digest}  Kitty-Pro-arm64-v8a.apk")).unwrap(),
+            digest
+        );
+        assert_eq!(parse_asset_sha256(&digest).unwrap(), digest);
+        // Case is not the document's business; the comparison lower-cases both.
+        assert_eq!(parse_asset_sha256(&digest.to_uppercase()).unwrap(), digest);
+        for bad in [
+            "",
+            "   ",
+            &"a".repeat(63),
+            &"a".repeat(65),
+            &"z".repeat(64),
+            "not-a-digest",
+        ] {
+            assert!(
+                parse_asset_sha256(bad).is_err(),
+                "{bad:?} must not read as a checksum"
+            );
+        }
+    }
+
+    /// The comparison is exact: equal digests match, and a single differing
+    /// character — at either end, or in the middle — does not. A mismatch is
+    /// reported as a mismatch, never as a partial match.
+    #[test]
+    fn a_digest_comparison_is_exact() {
+        let digest = "0123456789abcdef".repeat(4);
+        assert!(constant_time_eq_hex(&digest, &digest));
+        let mut wrong = digest.clone();
+        wrong.pop();
+        wrong.push('0');
+        assert!(!constant_time_eq_hex(&wrong, &digest));
+        let mut first = digest.clone();
+        first.replace_range(..1, "f");
+        assert!(!constant_time_eq_hex(&first, &digest));
+        // A different length is a mismatch, not a panic and not a match.
+        assert!(!constant_time_eq_hex(&digest, &digest[..63]));
+    }
+
+    #[test]
+    fn a_digest_renders_as_lower_case_hex() {
+        assert_eq!(hex_lower(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
+        assert_eq!(hex_lower(&[]), "");
     }
 }
 

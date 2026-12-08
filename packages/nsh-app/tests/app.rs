@@ -4092,7 +4092,7 @@ fn update_state(latest: Option<(&str, &str)>, auto_check: bool) -> String {
         || "null".to_owned(),
         |(version, title)| {
             format!(
-                r#"{{"version":"{version}","title":"{title}","url":"https://github.example.test/releases/{version}","notes":null,"published_at":null,"prerelease":false,"asset":null,"asset_size":0}}"#
+                r#"{{"version":"{version}","title":"{title}","url":"https://github.example.test/releases/{version}","notes":null,"published_at":null,"prerelease":false,"asset":null,"asset_size":0,"asset_url":null}}"#
             )
         },
     );

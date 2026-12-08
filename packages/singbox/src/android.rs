@@ -10,6 +10,7 @@ use std::{ffi::c_char, path::PathBuf, ptr};
 
 const BRIDGE_CLASS: &str = "com.kitty.pro.KittyVpnBridge";
 const DNS_BRIDGE_CLASS: &str = "com.kitty.pro.AndroidDnsBridge";
+const INSTALL_BRIDGE_CLASS: &str = "com.kitty.pro.KittyInstallBridge";
 
 /// Kept for the Kotlin `attach` call, but NSH 0.7 owns `ndk-context`.
 ///
@@ -177,6 +178,49 @@ pub fn files_dir() -> Result<PathBuf, CoreError> {
         env.get_string(&path)
             .map(|value| PathBuf::from(String::from(value)))
             .map_err(jni_error)
+    })
+}
+
+/// Hand a downloaded APK to Android's own installer.
+///
+/// The update check downloads and verifies the package in `api`; this is the
+/// last step, and the only one that leaves the process: the installer is a
+/// separate app, so the file crosses through `KittyFileProvider` as a
+/// `content://` URL. Returns the Kotlin side's message when the installer could
+/// not be started — a missing install permission, a path outside the shared
+/// directory — and `Ok(())` once the system dialog is up.
+pub fn install_apk(path: &std::path::Path) -> Result<(), CoreError> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| CoreError::AndroidVpn("更新包路径不是有效 UTF-8".to_string()))?
+        .to_string();
+    with_env(|env, context| {
+        let path = env.new_string(&path).map_err(jni_error)?;
+        let bridge = load_class(env, &context, INSTALL_BRIDGE_CLASS)?;
+        let value = env
+            .call_static_method(
+                &bridge,
+                "installApk",
+                "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
+                &[
+                    JValue::Object(&context),
+                    JValue::Object(&JObject::from(path)),
+                ],
+            )
+            .map_err(jni_error)?;
+        // The Kotlin side answers null when the installer was started, and a
+        // message when it could not be; a null is success, not a failure to read.
+        match value.l() {
+            Ok(message) if !message.as_raw().is_null() => {
+                let message = JString::from(message);
+                let message = env
+                    .get_string(&message)
+                    .map(|value| value.into())
+                    .map_err(jni_error)?;
+                Err(CoreError::AndroidVpn(message))
+            }
+            _ => Ok(()),
+        }
     })
 }
 
