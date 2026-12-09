@@ -141,11 +141,13 @@ before the user is at the keyboard:
   landed. TUN stands the restore down (`SkippedTun`) rather than prompting: the helper's
   authorization dialog at login is a dialog in front of nobody.
 - **恢复系统代理** (`restore_system_proxy`) decides whether a restore start also points the
-  system proxy back at the core. The fact it restores is *not* stored here: the
-  `system-proxy.pending` sentinel says whether the last run left the proxy managed, and it
-  survives a crash, which is the case where "remember what we did" would have been wrong.
-  The proxy is only ever set after the core reports connected — a proxy pointed at a port
-  nothing listens on is the exact failure the exit cleanup exists to prevent.
+  system proxy at the core. The switch *is* the record: nothing observable survives to be
+  read. A clean quit clears both the OS setting and the sentinel (the exit cleanup disables
+  the managed proxy and removes the sentinel), and a crash leaves the OS pointing at a dead
+  port that this boot's own cleanup removes before the core starts — so by the time a
+  restore runs, no observation still says "it was on last time". The proxy is only ever set
+  after the core reports connected — a proxy pointed at a port nothing listens on is the
+  exact failure the exit cleanup exists to prevent.
 
 A failed start retries on `domain::RESTORE_RETRY_DELAYS` (5s, 20s, 60s: a login launch races
 the network, and the interface may not be up yet) and then reports once, quietly — a machine

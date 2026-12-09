@@ -2944,7 +2944,7 @@ fn the_launch_switches_are_present_and_persist_across_a_relaunch() {
     app.press("role:switch[开机后自动启动代理]").unwrap();
     app.press("role:switch[恢复系统代理]").unwrap();
     app.wait_for("启动后将自动连接，无需手动打开").unwrap();
-    app.wait_for("上次退出时系统代理由本应用管理，启动连接后将恢复")
+    app.wait_for("开机自动连接成功后，将系统代理指向本应用")
         .unwrap();
     wait_until_profile(
         |stored| {

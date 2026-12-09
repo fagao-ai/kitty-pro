@@ -2347,7 +2347,7 @@ impl AppStore {
     }
 
     /// The launch-time restore: start the core when the user asked for it, then point the
-    /// system proxy back at it if that is also asked for and the last run left it managed.
+    /// system proxy at it when that is also asked for.
     ///
     /// Called once per session from the shell's boot effect, after the profile has landed.
     /// The decision is [`domain::restore_on_login_decision`]'s; what is here is the machinery
@@ -2356,10 +2356,14 @@ impl AppStore {
     ///
     /// The order is the hard part. A system proxy pointed at a port nothing listens on is the
     /// exact failure this app's exit cleanup exists to prevent, so the proxy is only ever
-    /// set after the core reports connected — and never after a start that failed. The
-    /// sentinel (`system-proxy.pending`) is what says the last run left it managed; it
-    /// survives a crash, which is the case where "remember what we did" would have been
-    /// wrong.
+    /// set after the core reports connected — and never after a start that failed.
+    ///
+    /// What the proxy restore keys on is the switch, not an observation of the last session:
+    /// neither the sentinel nor the OS setting survives to be read. A clean quit clears both
+    /// (the exit cleanup disables the managed proxy and removes the sentinel), and a crash
+    /// leaves the OS pointing at a dead port that this boot's own cleanup removes before the
+    /// core starts — so by the time a restore runs, nothing observable still says "it was on
+    /// last time". The switch is the only honest record of what the user wants at boot.
     ///
     /// Failures are reported, not swallowed: a start that never lands leaves a notice saying
     /// so, because a machine that booted into a silent failure looks like a machine with no
@@ -2413,9 +2417,15 @@ impl AppStore {
             let result = self.restore_try().await;
             let connected = self.connected.get_untracked();
             if connected {
-                if restore_system_proxy && api::system_proxy_was_managed_last_run() {
-                    // Only after the core is up, and only when the last run left the system
-                    // proxy managed: see the order note on `maybe_autostart`.
+                if restore_system_proxy {
+                    // Only after the core is up: the switch is the intent, and the OS
+                    // setting is not a signal worth reading here. A clean quit clears the
+                    // managed proxy (and the sentinel), and a crash leaves the OS pointing
+                    // at a dead port that this boot's own cleanup removes before the core
+                    // starts — either way, by the time a restore runs, nothing observable
+                    // still says "it was on last time". The switch is the only honest
+                    // record of what the user wants at boot, so it is what acts. See the
+                    // order note on `maybe_autostart`.
                     self.restore_system_proxy_after_start();
                 }
                 return;

@@ -661,7 +661,7 @@ const ENGLISH: &[(&str, &str)] = &[
     ("恢复系统代理", "Restore system proxy"),
     ("窗口将隐藏到托盘，可随时从托盘调出", "The window hides to the tray; open it from there"),
     ("启动后将自动连接，无需手动打开", "Connects automatically after launch"),
-    ("上次退出时系统代理由本应用管理，启动连接后将恢复", "Restores the system proxy the last run left managed"),
+    ("开机自动连接成功后，将系统代理指向本应用", "Points the system proxy at this app once the launch-time connect succeeds"),
     ("仅启动内核，不改动系统代理", "Starts the core only, leaving the system proxy alone"),
     ("已跳过开机自动启动：TUN 模式需要手动授权", "Skipped the launch-time start: TUN mode needs manual authorization"),
     ("开机自动启动失败：{}", "The launch-time start failed: {}"),

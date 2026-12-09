@@ -224,7 +224,7 @@ fn restore_system_proxy_row(store: AppStore) -> impl IntoElement {
         "恢复系统代理",
         move || {
             SharedString::from(if store.restore_system_proxy() {
-                "上次退出时系统代理由本应用管理，启动连接后将恢复"
+                "开机自动连接成功后，将系统代理指向本应用"
             } else {
                 "仅启动内核，不改动系统代理"
             })

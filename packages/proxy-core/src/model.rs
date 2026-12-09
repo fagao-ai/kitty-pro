@@ -671,11 +671,13 @@ pub struct AppProfile {
     /// session".
     #[serde(default)]
     pub restore_on_login: bool,
-    /// Whether the system proxy is pointed back at the core after a restore-on-login start.
+    /// Whether the system proxy is pointed at the core after a restore-on-login start.
     ///
-    /// The fact it restores is not stored here: the `system-proxy.pending` sentinel says whether
-    /// the last run left the system proxy managed by this app, and that file is what survives a
-    /// crash. This switch only decides whether the restore acts on it.
+    /// The switch *is* the record: nothing observable survives to be read. A clean quit clears
+    /// both the OS setting and the sentinel, and a crash leaves the OS pointing at a dead port
+    /// that the next boot's cleanup removes before the core starts — so by the time a restore
+    /// runs, no observation still says "it was on last time". This switch is the only honest
+    /// record of what the user wants at boot.
     #[serde(default)]
     pub restore_system_proxy: bool,
     /// Whether a launch shows its window. Off by default: the app lives in the tray, and a
