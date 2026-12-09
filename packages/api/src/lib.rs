@@ -804,6 +804,11 @@ mod tests;
 // 见 core.rs 里对锁顺序的说明。
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub use core::disable_managed_system_proxy_before_core_outage;
+/// The restore-on-login flow asks this on every platform: whether the last run
+/// left the system proxy managed by this app. On a platform without the
+/// adaptation (or a browser page) it answers false rather than failing, so the
+/// caller needs no cfg of its own.
+pub use platform::system_proxy_was_managed_last_run;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub use platform::{
     cleanup_stale_system_proxy_sentinel, run_tun_helper_from_args, shutdown_native_runtime,

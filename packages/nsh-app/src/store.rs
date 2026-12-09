@@ -177,7 +177,7 @@ impl Autostart {
         !matches!(self, Autostart::Unsupported)
     }
 
-    pub fn note(&self, busy: bool) -> String {
+    pub fn note(&self, busy: bool, restore_on_login: bool) -> String {
         if busy {
             return "正在写入当前用户的登录项".to_owned();
         }
@@ -187,11 +187,16 @@ impl Autostart {
             Autostart::Unsupported => String::new(),
             Autostart::Ready(enabled) => {
                 if *enabled {
-                    // Launching the app is all a login item can do. It does not connect, does not
-                    // open the listener and does not raise TUN — nothing writes those on launch,
-                    // and a note claiming otherwise would leave the machine unproxied after a
-                    // reboot while the setting read as if it were.
-                    "登录后自动启动，不自动连接".to_owned()
+                    // Launching the app is all a login item can do on its own; whether the
+                    // core then connects is the profile's 开机后自动启动代理 switch. The note
+                    // says which of the two the machine will do, because a note claiming a
+                    // connect that the switch has not asked for would leave the machine
+                    // unproxied after a reboot while the setting read as if it were.
+                    if restore_on_login {
+                        "登录后自动启动并连接".to_owned()
+                    } else {
+                        "登录后自动启动，不自动连接".to_owned()
+                    }
                 } else {
                     "手动打开后才工作".to_owned()
                 }
@@ -301,6 +306,26 @@ pub struct AppStore {
     /// action from setting the system proxy, and a spinner borrowed from one would report the
     /// wrong work on the wrong control.
     env_copy_busy: Signal<bool>,
+    /// Whether the app starts the core itself when it launches at login. Read from the
+    /// profile on boot; the settings row writes it.
+    restore_on_login: Signal<bool>,
+    /// Whether a restore-on-login start also points the system proxy back at the core.
+    /// Separate from `restore_on_login` on purpose: connecting and taking over the machine's
+    /// proxy settings are two different permissions, and a user may want one without the
+    /// other.
+    restore_system_proxy: Signal<bool>,
+    /// Whether a launch shows its window. Off by default: the app lives in the tray.
+    show_window_on_launch: Signal<bool>,
+    /// Whether the launch-time restore has already run (or stood down) this session. One
+    /// effect owns the launch; without this flag a re-run of the effect — the profile
+    /// reloading, a language switch rebuilding the tree — would start the core a second time.
+    restore_attempted: Signal<bool>,
+    /// Whether the launch-time window policy has already been applied this session. The
+    /// policy reads the profile's `show_window_on_launch`, so it can only be decided once
+    /// the profile has landed; the flag keeps a later re-run — the profile reloading, a
+    /// language switch rebuilding the tree — from hiding a window the user has since
+    /// opened from the tray.
+    launch_policy_applied: Signal<bool>,
     /// The rule editor's process picker: the list, and whether it has arrived. Owned by the
     /// store rather than the dialog because the read outlives the press that asked for it, and
     /// a picker closed and reopened while a read runs must not start a second one.
@@ -433,6 +458,11 @@ impl AppStore {
             autostart: signal(Autostart::Loading),
             autostart_busy: signal(false),
             env_copy_busy: signal(false),
+            restore_on_login: signal(false),
+            restore_system_proxy: signal(false),
+            show_window_on_launch: signal(false),
+            restore_attempted: signal(false),
+            launch_policy_applied: signal(false),
             processes: signal(Vec::new()),
             processes_loaded: signal(false),
             processes_busy: signal(false),
@@ -575,6 +605,19 @@ impl AppStore {
         self.profile_loaded.get()
     }
 
+    /// Mark the launch-time window policy as applied. The policy lives in `crate::lib`'s
+    /// root because hiding is a window request, but the once-per-launch flag belongs to
+    /// the store: the effect that reads it re-runs with the tree, and a flag in the tree
+    /// would be forgotten with it.
+    pub fn mark_launch_policy_applied(self) {
+        self.launch_policy_applied.set(true);
+    }
+
+    /// Whether the launch-time window policy has been applied this session.
+    pub fn launch_policy_applied(&self) -> bool {
+        self.launch_policy_applied.get()
+    }
+
     /// Local edits the running core has not applied: the banner's trigger.
     ///
     /// Tracked: an edit while connected moves only the revision, so an untracked read
@@ -594,6 +637,11 @@ impl AppStore {
                 }
             }
             self.profile_loaded.set(true);
+            // The launch-time restore reads the profile's own settings, so it can only be
+            // decided after they have landed. Inside this task rather than in the shell's
+            // effect: the effect runs before the read completes, and a decision made there
+            // would see the default `false` and stand down on every launch.
+            self.maybe_autostart();
         });
     }
 
@@ -632,6 +680,13 @@ impl AppStore {
             .set(profile.config_script_enabled);
         self.easy_tier.set(profile.easy_tier);
         self.group_selections.set(group_selections);
+        // The launch settings arrive with the profile and are read from it nowhere else: the
+        // restore decision below is made after this runs, and the settings rows and the
+        // window hide read these signals.
+        self.restore_on_login.set(profile.restore_on_login);
+        self.restore_system_proxy.set(profile.restore_system_proxy);
+        self.show_window_on_launch
+            .set(profile.show_window_on_launch);
         // A stored choice outranks the system appearance. Pushing it to the engine is
         // the whole point: setting the signal alone would relabel the switch while the
         // window stayed in the appearance the system asked for.
@@ -2008,6 +2063,9 @@ impl AppStore {
         profile.config_script = self.config_script.get_untracked();
         profile.group_selections = self.group_selections.get_untracked();
         profile.easy_tier = self.easy_tier.get_untracked();
+        profile.restore_on_login = self.restore_on_login.get_untracked();
+        profile.restore_system_proxy = self.restore_system_proxy.get_untracked();
+        profile.show_window_on_launch = self.show_window_on_launch.get_untracked();
         backend::save_profile(profile)
             .await
             .map_err(|error| error.to_string())
@@ -2226,6 +2284,209 @@ impl AppStore {
                 }
             }
             self.autostart_busy.set(false);
+        });
+    }
+
+    /// Whether the app starts the core itself when it launches at login.
+    pub fn restore_on_login(&self) -> bool {
+        self.restore_on_login.get()
+    }
+
+    /// Remember the boot-time start choice. Persisted alone, like the theme and the language:
+    /// the switch is the only field this path owns, so a concurrent edit to anything else in
+    /// the profile is not overwritten from a copy taken before it.
+    pub fn set_restore_on_login(self, enable: bool) {
+        if self.restore_on_login.get_untracked() == enable {
+            return;
+        }
+        self.restore_on_login.set(enable);
+        self.persist_launch_settings();
+    }
+
+    /// Whether a restore-on-login start also points the system proxy back at the core.
+    pub fn restore_system_proxy(&self) -> bool {
+        self.restore_system_proxy.get()
+    }
+
+    /// Remember the system-proxy restore choice, persisted alone for the reason
+    /// [`set_restore_on_login`] gives.
+    pub fn set_restore_system_proxy(self, enable: bool) {
+        if self.restore_system_proxy.get_untracked() == enable {
+            return;
+        }
+        self.restore_system_proxy.set(enable);
+        self.persist_launch_settings();
+    }
+
+    /// Whether a launch shows its window.
+    pub fn show_window_on_launch(&self) -> bool {
+        self.show_window_on_launch.get()
+    }
+
+    /// Remember the window choice, persisted alone for the reason
+    /// [`set_restore_on_login`] gives.
+    pub fn set_show_window_on_launch(self, show: bool) {
+        if self.show_window_on_launch.get_untracked() == show {
+            return;
+        }
+        self.show_window_on_launch.set(show);
+        self.persist_launch_settings();
+    }
+
+    /// Write the three launch settings, alone, for the reason `persist_theme` writes alone.
+    fn persist_launch_settings(self) {
+        self.work(async move {
+            let Ok(mut profile) = backend::load_profile().await else {
+                return;
+            };
+            profile.restore_on_login = self.restore_on_login.get_untracked();
+            profile.restore_system_proxy = self.restore_system_proxy.get_untracked();
+            profile.show_window_on_launch = self.show_window_on_launch.get_untracked();
+            let _ = backend::save_profile(profile).await;
+        });
+    }
+
+    /// The launch-time restore: start the core when the user asked for it, then point the
+    /// system proxy back at it if that is also asked for and the last run left it managed.
+    ///
+    /// Called once per session from the shell's boot effect, after the profile has landed.
+    /// The decision is [`domain::restore_on_login_decision`]'s; what is here is the machinery
+    /// around it — the one-shot flag, the start itself, the retries, and the order the system
+    /// proxy is applied in.
+    ///
+    /// The order is the hard part. A system proxy pointed at a port nothing listens on is the
+    /// exact failure this app's exit cleanup exists to prevent, so the proxy is only ever
+    /// set after the core reports connected — and never after a start that failed. The
+    /// sentinel (`system-proxy.pending`) is what says the last run left it managed; it
+    /// survives a crash, which is the case where "remember what we did" would have been
+    /// wrong.
+    ///
+    /// Failures are reported, not swallowed: a start that never lands leaves a notice saying
+    /// so, because a machine that booted into a silent failure looks like a machine with no
+    /// proxy at all. Retries cover the boot race (the network is not up yet); they stop at
+    /// [`domain::RESTORE_RETRY_DELAYS`]' end rather than retrying for ever, so a genuinely
+    /// broken config does not keep knocking.
+    pub fn maybe_autostart(self) {
+        if self.restore_attempted.get_untracked() {
+            return;
+        }
+        let decision = crate::domain::restore_on_login_decision(
+            self.restore_on_login.get_untracked(),
+            self.connected.get_untracked(),
+            self.tun_enabled.get_untracked(),
+            self.restore_system_proxy.get_untracked(),
+        );
+        match decision {
+            crate::domain::RestoreOnLogin::Off => {
+                self.restore_attempted.set(true);
+            }
+            crate::domain::RestoreOnLogin::SkippedTun => {
+                self.restore_attempted.set(true);
+                self.feedback
+                    .info(i18n::tr("已跳过开机自动启动：TUN 模式需要手动授权"));
+            }
+            crate::domain::RestoreOnLogin::Start {
+                restore_system_proxy,
+            } => {
+                self.restore_attempted.set(true);
+                self.restore_start(0, restore_system_proxy);
+            }
+        }
+    }
+
+    /// One attempt of the restore, and its retry schedule.
+    ///
+    /// `attempt` indexes [`domain::RESTORE_RETRY_DELAYS`]; the delay before this attempt is
+    /// awaited here, so the first attempt (index 0) starts immediately and the retries space
+    /// themselves out. The loop ends when the core is connected, when the attempts run out,
+    /// or when the user takes over — a manual 启动代理 or 断开 during the window makes
+    /// `core_busy`/`connected` say so, and the loop respects both rather than fighting them.
+    fn restore_start(self, attempt: usize, restore_system_proxy: bool) {
+        self.work(async move {
+            if let Some(delay) = crate::domain::RESTORE_RETRY_DELAYS.get(attempt.wrapping_sub(1)) {
+                timer(*delay).await;
+            }
+            // The user took over while this was waiting: a manual press owns the core now.
+            if self.core_busy.get_untracked() != CoreBusy::Idle || self.connected.get_untracked() {
+                return;
+            }
+            let result = self.restore_try().await;
+            let connected = self.connected.get_untracked();
+            if connected {
+                if restore_system_proxy && api::system_proxy_was_managed_last_run() {
+                    // Only after the core is up, and only when the last run left the system
+                    // proxy managed: see the order note on `maybe_autostart`.
+                    self.restore_system_proxy_after_start();
+                }
+                return;
+            }
+            // Not connected: retry while the schedule has attempts left, and say so when it
+            // does not. `result` is the last failure's words, kept for that notice.
+            //
+            // The arithmetic: the first attempt (index 0) runs immediately, and each retry
+            // awaits `RESTORE_RETRY_DELAYS[attempt - 1]` before it. So there is one attempt
+            // per delay plus the immediate one, and the schedule is exhausted once `attempt`
+            // reaches the delay count.
+            if attempt < crate::domain::RESTORE_RETRY_DELAYS.len() {
+                self.restore_start(attempt + 1, restore_system_proxy);
+            } else {
+                let reason = match result {
+                    Ok(()) => "内核未启动".to_owned(),
+                    Err(text) => text,
+                };
+                self.feedback
+                    .error(i18n::fill("开机自动启动失败：{}", &[&reason]));
+            }
+        });
+    }
+
+    /// One start attempt through the same path the 启动代理 button takes, minus its notices:
+    /// a failed attempt is retried silently, and only the last failure is reported. Returns
+    /// the failure's words on `Err` so the retry loop can carry them to that notice.
+    async fn restore_try(self) -> Result<(), String> {
+        if self.core_busy.get_untracked() != CoreBusy::Idle {
+            return Err("内核正在处理其他请求".to_owned());
+        }
+        self.core_busy.set(CoreBusy::Toggling);
+        self.bump_generation();
+        let request = self.connection_request();
+        let outcome = backend::set_core_enabled(true, Some(request)).await;
+        self.core_busy.set(CoreBusy::Idle);
+        match outcome {
+            Ok(status) => {
+                self.apply_core_status(status, true);
+                self.config_revision.set(0);
+                self.start_polling();
+                Ok(())
+            }
+            Err(error) => {
+                let text = error.to_string();
+                self.core_note.set(Some(text.clone()));
+                Err(text)
+            }
+        }
+    }
+
+    /// Point the system proxy back at the core after a restore start. A refusal is reported
+    /// and the status re-read, the same contract [`set_system_proxy`] keeps — but without the
+    /// success notice, because a restore that worked is not news the user asked for at boot.
+    fn restore_system_proxy_after_start(self) {
+        self.system_proxy_busy.set(true);
+        self.work(async move {
+            match backend::set_system_proxy(true).await {
+                Ok(status) => self.system_proxy.set(SystemProxy::Ready(status)),
+                Err(error) => {
+                    self.feedback
+                        .error(i18n::fill("开机恢复系统代理失败：{}", &[&error]));
+                    match backend::system_proxy_status().await {
+                        Ok(status) => self.system_proxy.set(SystemProxy::Ready(status)),
+                        Err(refresh) => self
+                            .system_proxy
+                            .set(SystemProxy::Failed(refresh.to_string())),
+                    }
+                }
+            }
+            self.system_proxy_busy.set(false);
         });
     }
 
@@ -2661,6 +2922,12 @@ impl AppStore {
             config_script: self.config_script.get_untracked(),
             group_selections: self.group_selections.get_untracked(),
             easy_tier: self.easy_tier.get_untracked(),
+            // The three login/launch settings travel with the profile like any other: a pull
+            // that reset them would silently turn off a machine's boot-time proxy, which is
+            // exactly the promise the user made when they switched them on.
+            restore_on_login: self.restore_on_login.get_untracked(),
+            restore_system_proxy: self.restore_system_proxy.get_untracked(),
+            show_window_on_launch: self.show_window_on_launch.get_untracked(),
         }
     }
 

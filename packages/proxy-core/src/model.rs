@@ -662,6 +662,32 @@ pub struct AppProfile {
     pub group_selections: HashMap<String, String>,
     #[serde(default)]
     pub easy_tier: EasyTierSettings,
+    /// Whether the app starts the core itself when it launches at login.
+    ///
+    /// The login item only launches the app; connecting is a separate decision the user makes
+    /// here. Off by default, so an upgrade changes nothing for anyone who has not asked for it.
+    /// A profile that once had it on keeps starting the core after a reboot, whatever the last
+    /// session's state was — "connect on every login" is the behaviour, not "resume the last
+    /// session".
+    #[serde(default)]
+    pub restore_on_login: bool,
+    /// Whether the system proxy is pointed back at the core after a restore-on-login start.
+    ///
+    /// The fact it restores is not stored here: the `system-proxy.pending` sentinel says whether
+    /// the last run left the system proxy managed by this app, and that file is what survives a
+    /// crash. This switch only decides whether the restore acts on it.
+    #[serde(default)]
+    pub restore_system_proxy: bool,
+    /// Whether a launch shows its window. Off by default: the app lives in the tray, and a
+    /// window the user did not ask for is in the way of whatever they were doing when the
+    /// machine booted.
+    #[serde(default = "default_show_window_on_launch")]
+    pub show_window_on_launch: bool,
+}
+
+/// The default of `show_window_on_launch`: windows are hidden until asked for.
+fn default_show_window_on_launch() -> bool {
+    false
 }
 
 /// The portable part of a profile shared between devices.
@@ -808,6 +834,9 @@ impl Default for AppProfile {
             config_script: String::new(),
             group_selections: HashMap::new(),
             easy_tier: EasyTierSettings::default(),
+            restore_on_login: false,
+            restore_system_proxy: false,
+            show_window_on_launch: default_show_window_on_launch(),
         }
     }
 }

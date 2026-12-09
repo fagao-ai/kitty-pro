@@ -130,6 +130,20 @@ fn session_card(store: AppStore) -> impl IntoElement {
             move || store.autostart().is_supported(),
             move || autostart_row(store),
         ))
+        // The window policy applies to every launch, login or manual, so it sits with the
+        // login item rather than under appearance: it is about what the machine does when
+        // the app starts, not how the window looks once it is open.
+        .child(window_policy_row(store))
+        // The restore rows only mean something where a login item can exist: on a phone the
+        // card would otherwise offer "connect at login" with no login to attach it to.
+        .child(when(
+            move || store.autostart().is_supported(),
+            move || restore_on_login_row(store),
+        ))
+        .child(when(
+            move || store.autostart().is_supported(),
+            move || restore_system_proxy_row(store),
+        ))
         .p_5()
         .rounded(theme::radius_card())
         .border_1()
@@ -146,10 +160,78 @@ fn session_card(store: AppStore) -> impl IntoElement {
 fn autostart_row(store: AppStore) -> impl IntoElement {
     controls::switch_row_state(
         "登录时启动",
-        move || store.autostart().note(store.autostart_busy()),
+        move || {
+            store
+                .autostart()
+                .note(store.autostart_busy(), store.restore_on_login())
+        },
         move || store.autostart().enabled(),
         move || !store.autostart().is_ready() || store.autostart_busy(),
         move |next| store.set_autostart(next),
+    )
+}
+
+/// Whether a launch shows its window or hides to the tray.
+///
+/// Off by default, which is the change this row carries: the app used to open its window on
+/// every launch, and now it waits in the tray unless asked. The note says where the window
+/// went, because a switch that hides the only way in needs to name that way.
+fn window_policy_row(store: AppStore) -> impl IntoElement {
+    controls::switch_row_state(
+        "启动时显示窗口",
+        move || {
+            SharedString::from(if store.show_window_on_launch() {
+                "已启用"
+            } else {
+                "窗口将隐藏到托盘，可随时从托盘调出"
+            })
+        },
+        move || store.show_window_on_launch(),
+        || false,
+        move |next| store.set_show_window_on_launch(next),
+    )
+}
+
+/// Whether the app starts the core itself when it launches at login.
+///
+/// The decision the login item cannot make on its own: an entry launches the app, and
+/// whether the app then connects is the user's call. Stored in the profile, so it survives
+/// a sync pull and a reinstall of the login item alike.
+fn restore_on_login_row(store: AppStore) -> impl IntoElement {
+    controls::switch_row_state(
+        "开机后自动启动代理",
+        move || {
+            SharedString::from(if store.restore_on_login() {
+                "启动后将自动连接，无需手动打开"
+            } else {
+                "手动打开后才工作"
+            })
+        },
+        move || store.restore_on_login(),
+        || false,
+        move |next| store.set_restore_on_login(next),
+    )
+}
+
+/// Whether a restore-on-login start also points the system proxy back at the core.
+///
+/// Separate from the row above because taking over the machine's proxy settings is a bigger
+/// step than connecting: the user may want the core up at boot and still choose when the
+/// system follows it. The fact it restores — whether the last run left the proxy managed —
+/// is the sentinel's, not this switch's.
+fn restore_system_proxy_row(store: AppStore) -> impl IntoElement {
+    controls::switch_row_state(
+        "恢复系统代理",
+        move || {
+            SharedString::from(if store.restore_system_proxy() {
+                "上次退出时系统代理由本应用管理，启动连接后将恢复"
+            } else {
+                "仅启动内核，不改动系统代理"
+            })
+        },
+        move || store.restore_system_proxy(),
+        || false,
+        move |next| store.set_restore_system_proxy(next),
     )
 }
 

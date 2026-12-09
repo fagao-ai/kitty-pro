@@ -1462,6 +1462,62 @@ pub fn system_proxy_offered(status: &SystemProxy, is_phone: bool) -> bool {
     }
 }
 
+/// What the launch-time restore decided, before any of it touches the core.
+///
+/// One decision, four inputs, so the whole question is answerable in a unit test without a
+/// store, a profile on disk or a window: should this launch start the core by itself, and
+/// should it then point the system proxy back at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreOnLogin {
+    /// The user has not asked for it, or the core is already running.
+    Off,
+    /// The last session left TUN on. Restoring would need the privileged helper's
+    /// authorization prompt, which at login nobody is there to answer, so the restore stands
+    /// down and says why instead of hanging on a dialog no one sees.
+    SkippedTun,
+    /// Start the core; `restore_system_proxy` says whether the system proxy follows.
+    Start { restore_system_proxy: bool },
+}
+
+/// Decide the launch-time restore from the stored facts.
+///
+/// `connected` matters as much as the switch: a launch over a core that is already running
+/// (a second instance, a relaunch after a crash mid-session) must not start a second one or
+/// re-apply anything.
+///
+/// `tun_enabled` is read from the stored profile rather than from a request because the
+/// request is built from it: if TUN is on, the start this function authorises would need the
+/// helper's prompt, and a prompt at login is a dialog in front of a user who is not there.
+pub const fn restore_on_login_decision(
+    restore_on_login: bool,
+    connected: bool,
+    tun_enabled: bool,
+    restore_system_proxy: bool,
+) -> RestoreOnLogin {
+    if !restore_on_login || connected {
+        return RestoreOnLogin::Off;
+    }
+    if tun_enabled {
+        return RestoreOnLogin::SkippedTun;
+    }
+    RestoreOnLogin::Start {
+        restore_system_proxy,
+    }
+}
+
+/// How long to wait before each retry of a failed restore-on-login start.
+///
+/// A login launch races the network: the machine is up, the interface may not be. The first
+/// retry comes quickly, because a slow DHCP answer is the common failure; the last comes
+/// late, because a machine that takes minutes to reach the network still gets its proxy.
+/// Four attempts in total — one immediate plus the three retries below: enough to outlast a
+/// boot, short enough that a genuinely broken config does not keep retrying for ten minutes.
+pub const RESTORE_RETRY_DELAYS: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(20),
+    std::time::Duration::from_secs(60),
+];
+
 /// The first id missing from the list, so a delete followed by an add does not hand out an
 /// id a log row still refers to.
 pub fn next_custom_rule_id(rules: &[proxy_core::CustomRule]) -> Option<u64> {
@@ -3847,5 +3903,91 @@ mod update_tests {
         assert!(SettingsSection::Updates.visible("忽略"));
         assert!(!SettingsSection::Updates.visible("webdav"));
         assert!(visible_settings_sections("关于").contains(&SettingsSection::About));
+    }
+
+    /// The restore is the user's decision first: off means nothing happens, whatever else is
+    /// true.
+    #[test]
+    fn the_restore_stands_down_when_not_asked_for() {
+        assert_eq!(
+            restore_on_login_decision(false, false, false, false),
+            RestoreOnLogin::Off
+        );
+        // Even with the system-proxy switch on: that switch only decides what a start does,
+        // and a start that was never authorised happens nowhere.
+        assert_eq!(
+            restore_on_login_decision(false, false, false, true),
+            RestoreOnLogin::Off
+        );
+    }
+
+    /// A launch over a running core is not a failed start to retry: the core is up, so the
+    /// restore has nothing to do and must not start a second one.
+    #[test]
+    fn a_running_core_needs_no_restore() {
+        assert_eq!(
+            restore_on_login_decision(true, true, false, false),
+            RestoreOnLogin::Off
+        );
+        assert_eq!(
+            restore_on_login_decision(true, true, true, true),
+            RestoreOnLogin::Off
+        );
+    }
+
+    /// TUN at login means the helper's prompt, and a prompt at login is a dialog in front of
+    /// nobody. The restore stands down and says why, rather than hanging on an authorization
+    /// window the user cannot see or answer.
+    #[test]
+    fn tun_skips_the_restore_rather_than_prompting() {
+        assert_eq!(
+            restore_on_login_decision(true, false, true, false),
+            RestoreOnLogin::SkippedTun
+        );
+        // The system-proxy switch does not change that: the skip is about the start itself,
+        // which never happens.
+        assert_eq!(
+            restore_on_login_decision(true, false, true, true),
+            RestoreOnLogin::SkippedTun
+        );
+    }
+
+    /// The happy path carries the user's system-proxy choice through untouched: the switch
+    /// decides, the sentinel decides whether there is anything to restore, and this function
+    /// only ever passes the choice on.
+    #[test]
+    fn the_restore_starts_and_passes_the_proxy_choice_on() {
+        assert_eq!(
+            restore_on_login_decision(true, false, false, false),
+            RestoreOnLogin::Start {
+                restore_system_proxy: false
+            }
+        );
+        assert_eq!(
+            restore_on_login_decision(true, false, false, true),
+            RestoreOnLogin::Start {
+                restore_system_proxy: true
+            }
+        );
+    }
+
+    /// The retry plan outlives a slow boot without outliving it by much: the delays grow, and
+    /// the last one is still minutes rather than hours.
+    #[test]
+    fn the_restore_retries_grow_and_stop() {
+        assert!(RESTORE_RETRY_DELAYS.len() >= 2);
+        for pair in RESTORE_RETRY_DELAYS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "retry delays must grow: {:?} then {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        let total: std::time::Duration = RESTORE_RETRY_DELAYS.iter().sum();
+        assert!(
+            total < std::time::Duration::from_secs(10 * 60),
+            "the whole retry window should stay under ten minutes, got {total:?}"
+        );
     }
 }

@@ -69,7 +69,7 @@ All six destinations are ported: Overview, Nodes, Subscriptions, Rules, Logs and
 | 订阅 | Import from a URL or pasted links, refresh one or all, switch the active one, edit a row's name and source in place, delete |
 | 规则 | Custom routing rules and per-domain DNS, on two tabs, with the process picker, plus the QuickJS override on Settings |
 | 日志 | The routed connections and the core's own lines, filtered by tally and search |
-| 设置 | Appearance and language, where traffic goes, how the machine hands it over, EasyTier overlay membership (phone only), login item, cloud sync, app updates, the config script, the diagnostic report — several cards' rows belong to one idiom only, so the cards are withheld elsewhere (see [The same screens on a phone](#the-same-screens-on-a-phone)) |
+| 设置 | Appearance and language, where traffic goes, how the machine hands it over, EasyTier overlay membership (phone only), login item and the boot behaviour beside it (window policy, restore-on-login, proxy restore), cloud sync, app updates, the config script, the diagnostic report — several cards' rows belong to one idiom only, so the cards are withheld elsewhere (see [The same screens on a phone](#the-same-screens-on-a-phone)) |
 
 The overview carries the switch that points the operating system at the core. Connecting
 opens a listener on 7890; that switch is what makes anything use it, so it stays on 总览 beside
@@ -120,6 +120,39 @@ start two copies at login, so `src/autostart.rs` hands the old registration over
 start: it enables NSH's item first, and removes the old one only once the system reports the new
 one on. A macOS registration waiting for the user's approval keeps the old entry until they allow
 it, so an upgrade never turns autostart off in the meantime.
+
+### Boot: connect, restore the proxy, and stay out of the way
+
+Three settings share the 启动与终端 card, and together they decide what the machine does
+before the user is at the keyboard:
+
+- **启动时显示窗口** is off by default: a launch hides its window to the tray (the tray is
+  mounted at the root, and ✕ has always hidden rather than quit). The policy is applied by
+  `launch_window_policy` in `src/lib.rs`, which waits for `profile_loaded` — the effect runs at
+  mount, before the profile has landed, and a hide fired then would hide the window even for a
+  user who asked to see it; the store's `launch_policy_applied` flag keeps a later re-run from
+  hiding a window the user has since opened. The headless suite seeds the field on, because a
+  hidden surface reports no text and every assertion in `tests/app.rs` reads text.
+- **开机后自动启动代理** (`restore_on_login`) makes a launch start the core itself, every
+  login, whatever the last session's state was — "connect on every login" is the behaviour,
+  not "resume the last session". The decision is `domain::restore_on_login_decision`, a pure
+  function of the switch, the running state and the stored TUN preference; the machinery
+  around it is `AppStore::maybe_autostart`, called from `load_profile` once the profile has
+  landed. TUN stands the restore down (`SkippedTun`) rather than prompting: the helper's
+  authorization dialog at login is a dialog in front of nobody.
+- **恢复系统代理** (`restore_system_proxy`) decides whether a restore start also points the
+  system proxy back at the core. The fact it restores is *not* stored here: the
+  `system-proxy.pending` sentinel says whether the last run left the proxy managed, and it
+  survives a crash, which is the case where "remember what we did" would have been wrong.
+  The proxy is only ever set after the core reports connected — a proxy pointed at a port
+  nothing listens on is the exact failure the exit cleanup exists to prevent.
+
+A failed start retries on `domain::RESTORE_RETRY_DELAYS` (5s, 20s, 60s: a login launch races
+the network, and the interface may not be up yet) and then reports once, quietly — a machine
+that booted into a silent failure looks like a machine with no proxy at all. The login item's
+note follows the switch: 登录后自动启动并连接 when the restore is on, 登录后自动启动，不自动连接
+when it is not, because a note claiming a connect the switch has not asked for would leave the
+machine unproxied after a reboot while the setting read as if it were.
 
 Three things are worth knowing about how they behave:
 
@@ -918,6 +951,14 @@ named, settled, and unreachable in the state where a press would cost something.
 the exception, and the reason is in the section above: NSH's clipboard belongs to the test, so
 that one can be pressed and read back.
 
+The boot switches are pressed, because their presses are side-effect-free: 开机后自动启动代理
+and 恢复系统代理 write the profile and nothing else (`the_launch_switches_are_present_and_persist_across_a_relaunch`,
+`the_login_note_follows_the_restore_switch`), and 启动时显示窗口 only moves a window the test
+surface owns. What the suite does *not* do is let a launch actually connect: a seeded profile
+with `restore_on_login: true` would call `set_core_enabled` for real, so the restore's
+decision is covered as a pure function (`domain::restore_on_login_decision` and its tests) and
+the screen coverage stops at the switches that write it.
+
 复制代理环境变量 is no longer on that list because it is no longer on screen. The user asked for
 it off the settings page; `AppStore::copy_proxy_environment` stays, waiting for the menu-bar item
 that should own the action (see 托盘 in the gap list). While it was on the page its note claimed
@@ -974,3 +1015,13 @@ chain is read out of `KittyVpnBridge.traffic()`, `KittyVpnService.trafficPayload
 card saying 运行中, with the chart flat — is the symptom it predicts exactly. No device or
 emulator is attached to this machine and the suite starts no core, so it was never reproduced
 here. It is worth confirming on the phone: 启动代理, then watch 运行时长 climb and the bars move.
+
+The boot restore has the same shape, and the honest list is longer than the tests. The decision
+(`domain::restore_on_login_decision`), the retry schedule (`domain::RESTORE_RETRY_DELAYS`) and
+the switches that write the profile are all covered; what is reasoned rather than observed is
+the whole live path — that a login launch really starts the core before the network is up, that
+the retries really outlast a slow boot, that the system proxy really comes back after the core
+reports connected, and that the hidden window really stays hidden until the tray opens it. The
+suite starts no core and hides nothing a test can see, so every one of those is a boot away
+from being proven. It is worth one real reboot with 开机后自动启动代理 and 恢复系统代理 on:
+log in, watch the tray, and check the system proxy settings.

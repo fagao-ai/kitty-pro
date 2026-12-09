@@ -293,6 +293,32 @@ pub fn cleanup_stale_system_proxy_sentinel() {
     let _ = std::fs::remove_file(path);
 }
 
+/// Whether the last run of this app left the system proxy pointed at its own
+/// core — the `system-proxy.pending` sentinel is still on disk.
+///
+/// This is the durable half of "was the system proxy on when we last quit": the
+/// sentinel is written when the proxy is enabled and removed when it is
+/// disabled, and it survives a crash, so a boot that lost power mid-session
+/// still finds the truth here. The restore-on-login flow reads it to decide
+/// whether to point the system proxy back at the core it is about to start;
+/// the user's separate 恢复系统代理 switch decides whether to act on the answer.
+///
+/// Best effort by nature: an unreadable path or a failed read answers `false`
+/// rather than an error, because the caller's question is "should we restore",
+/// and not knowing must not become "restore anyway".
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub fn system_proxy_was_managed_last_run() -> bool {
+    system_proxy_sentinel_path().is_ok_and(|path| path.exists())
+}
+
+/// [`system_proxy_was_managed_last_run`] where there is no system proxy to
+/// manage: a browser page, or a platform without the adaptation. Always false,
+/// so a restore never claims a fact this build cannot observe.
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+pub fn system_proxy_was_managed_last_run() -> bool {
+    false
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub(crate) fn set_native_system_proxy(enabled: bool) -> Result<SystemProxyStatus, ApiError> {
     let _operation = system_proxy_operation_lock()?;

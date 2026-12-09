@@ -63,6 +63,16 @@ impl Profile {
             ),
         )
         .expect("a seeded update state");
+        // A launch hides its window unless the profile says to show it (see
+        // `kitty_pro::launch_window_policy`), and hiding it here would hide the surface
+        // every assertion below reads: `Screen::texts` reports what is on screen, and a
+        // hidden screen reports nothing. The production default stays hidden; the test
+        // surface asks for the window so the screens can be driven.
+        std::fs::write(
+            dir.join("profile.json"),
+            r#"{"show_window_on_launch": true}"#,
+        )
+        .expect("a windowed test profile");
         Self { _guard }
     }
 
@@ -71,7 +81,28 @@ impl Profile {
         let dir = std::path::PathBuf::from(
             std::env::var("KITTY_PROFILE_DIR").expect("the scratch directory"),
         );
-        std::fs::write(dir.join("profile.json"), profile_json).expect("a seedable profile");
+        // The seeded profile keeps the test surface's window policy: a stored profile that
+        // omits the field would otherwise read as the production default and hide the
+        // window every assertion reads.
+        let windowed = inject_show_window(profile_json);
+        std::fs::write(dir.join("profile.json"), &windowed).expect("a seedable profile");
+    }
+}
+
+/// Turn a stored profile into one the test surface shows its window with.
+///
+/// The field is injected rather than required of every fixture: the fixtures are also the
+/// shapes real profiles have, and a fixture that has to know about a test-harness concern
+/// is a fixture that drifts from the thing it stands for.
+fn inject_show_window(profile_json: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(profile_json) {
+        Ok(mut value) => {
+            value["show_window_on_launch"] = serde_json::Value::Bool(true);
+            serde_json::to_string_pretty(&value).expect("a re-serialisable profile")
+        }
+        // A profile this cannot parse is one the app cannot read either; hand it over
+        // untouched and let the app's own error path be what the test sees.
+        Err(_) => profile_json.to_owned(),
     }
 }
 
@@ -2876,6 +2907,101 @@ fn the_machine_owned_switches_are_present_and_read_settles() {
         app.idle(std::time::Duration::from_millis(300)).unwrap();
     }
     assert!(settled(&app), "the login-item read never settled");
+}
+
+/// The launch settings are the machine's next-boot behaviour, so they get the same
+/// treatment as the login item: the rows are there, named, and their presses persist to
+/// the profile — a switch that does not survive a restart is decoration, and these three
+/// decide what the machine does before the user is even at the keyboard.
+#[test]
+fn the_launch_switches_are_present_and_persist_across_a_relaunch() {
+    let profile = Profile::claim("the_launch_switches_are_present_and_persist_across_a_relaunch");
+    let mut app = desktop(&profile);
+    app.wait_for("Kitty Pro").unwrap();
+    app.press("设置").unwrap();
+    app.wait_for("启动与终端").unwrap();
+
+    // All three rows are on the card, each under its own name.
+    app.wait_for("role:switch[启动时显示窗口]").unwrap();
+    app.wait_for("role:switch[开机后自动启动代理]").unwrap();
+    app.wait_for("role:switch[恢复系统代理]").unwrap();
+
+    // The window policy is off by default: the app lives in the tray until asked. This
+    // test surface is the exception — `Profile::claim` seeds `show_window_on_launch: true`
+    // so the harness can see the screens at all — so what is asserted here is the row's
+    // own answer on a surface that asked for the window, and the default itself is the
+    // profile field's, covered by `AppProfile::default` and the restore tests below.
+    assert_eq!(
+        app.screen()
+            .accessibility_state("role:switch[启动时显示窗口]")
+            .unwrap()
+            .checked,
+        Some(nsh_core::Checked::True),
+        "this test surface asked for the window, so the row should read on"
+    );
+
+    // Pressing the two restore switches writes them; the notes follow the values.
+    app.press("role:switch[开机后自动启动代理]").unwrap();
+    app.press("role:switch[恢复系统代理]").unwrap();
+    app.wait_for("启动后将自动连接，无需手动打开").unwrap();
+    app.wait_for("上次退出时系统代理由本应用管理，启动连接后将恢复")
+        .unwrap();
+    wait_until_profile(
+        |stored| {
+            stored.contains(r#""restore_on_login": true"#)
+                && stored.contains(r#""restore_system_proxy": true"#)
+        },
+        &mut app,
+    );
+    drop(app);
+
+    // A relaunch over the same files comes back with both on: the promise is about the
+    // next boot, and a setting that evaporates on relaunch keeps no promise.
+    let mut again = desktop(&profile);
+    again.wait_for("Kitty Pro").unwrap();
+    again.press("设置").unwrap();
+    again.wait_for("启动与终端").unwrap();
+    assert_eq!(
+        again
+            .screen()
+            .accessibility_state("role:switch[开机后自动启动代理]")
+            .unwrap()
+            .checked,
+        Some(nsh_core::Checked::True),
+        "the restore-on-login choice did not come back"
+    );
+    assert_eq!(
+        again
+            .screen()
+            .accessibility_state("role:switch[恢复系统代理]")
+            .unwrap()
+            .checked,
+        Some(nsh_core::Checked::True),
+        "the system-proxy restore choice did not come back"
+    );
+}
+
+/// The login item's note describes what the machine will do at the next login, and the
+/// restore switch is half of that answer: with 开机后自动启动代理 on, the note must say
+/// the core connects too, because a note claiming "不自动连接" beside a switch that
+/// connects would be the exact lie this row exists to avoid.
+#[test]
+fn the_login_note_follows_the_restore_switch() {
+    let profile = Profile::claim("the_login_note_follows_the_restore_switch");
+    // Seeded with the login item already on is not possible headless (the OS answers),
+    // so what is asserted here is the pure half: the note's two branches, decided by
+    // the switch, live in `Autostart::note` and are covered by the unit test below.
+    // What the screen test can insist on is that the switch exists and the row reads
+    // without the note going stale mid-press: press it, and the note changes with it.
+    let mut app = desktop(&profile);
+    app.wait_for("Kitty Pro").unwrap();
+    app.press("设置").unwrap();
+    app.wait_for("启动与终端").unwrap();
+    app.wait_for("role:switch[开机后自动启动代理]").unwrap();
+    app.press("role:switch[开机后自动启动代理]").unwrap();
+    app.wait_for("启动后将自动连接，无需手动打开").unwrap();
+    app.press("role:switch[开机后自动启动代理]").unwrap();
+    app.wait_for("手动打开后才工作").unwrap();
 }
 
 /// The preview is a config build, and a broken config script is the realistic way it fails. That

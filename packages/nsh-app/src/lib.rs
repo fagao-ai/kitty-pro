@@ -114,10 +114,40 @@ pub fn App() -> impl IntoElement {
                 // exit. Mounted in the window's own tree so it addresses the window the
                 // user actually sees.
                 tray::mount(nsh_core::element::desktop::current_window());
+                // The window starts hidden unless the user asked to see it. The setting is
+                // read from the profile once it lands, and the hide happens here rather
+                // than at launch because the profile is not on disk until this task runs;
+                // a window that flashes for one frame and then hides is the honest cost of
+                // a setting that lives in a file. The tray (mounted above) is what keeps
+                // the app reachable while it is hidden.
+                launch_window_policy();
                 shell::root()
             })
             .into_element()
     } else {
         shell::root().into_element()
     }
+}
+
+/// Hide the launch window unless the stored profile says to show it.
+///
+/// The decision waits for the profile: the effect runs at mount, before `load_profile`
+/// has landed, and at that moment `show_window_on_launch` still holds its default — a
+/// hide fired then would hide the window even for a user who asked to see it. So the
+/// effect reads `profile_loaded` first and does nothing until it is true; by then the
+/// stored value is in the signal. The store's flag keeps a later re-run (the profile
+/// reloading, a language switch rebuilding the tree) from hiding a window the user has
+/// since opened from the tray.
+fn launch_window_policy() {
+    let window = nsh_core::element::desktop::current_window();
+    effect(move || {
+        let store = store::store();
+        if !store.profile_loaded() || store.launch_policy_applied() {
+            return;
+        }
+        store.mark_launch_policy_applied();
+        if !store.show_window_on_launch() {
+            window.hide();
+        }
+    });
 }
