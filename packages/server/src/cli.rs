@@ -23,7 +23,7 @@ use std::{
 const DAEMON_CHILD: &str = "KITTY_PRO_WEB_DAEMON_CHILD";
 const READY_PATH: &str = "/__kitty_pro_daemon_ready";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
-pub const HELP: &str = "用法: web [--port <1-65535>] [--allow-lan] [--daemon [--log-file <路径>]]\n\n  --port       覆盖 PORT 环境变量（默认 7897）\n  --allow-lan  允许 IP 环境变量绑定非 loopback 地址\n  --daemon     后台启动，等待服务就绪后退出\n  --log-file   后台日志追加路径（默认 kitty-pro-web.log）\n  -h, --help   显示帮助\n\nIP 环境变量指定绑定 IP（默认 127.0.0.1）。绑定非 loopback 需要\n--allow-lan（或 KITTY_PRO_ALLOW_LAN=1），并将直连主机名加入\nKITTY_PRO_ALLOWED_HOSTS（逗号分隔的主机名精确白名单，IP 直连不受限）。\n保留 dx serve 设置的 PORT/IP；不要在 dx serve 下使用 --daemon。";
+pub const HELP: &str = "用法: web [--port <1-65535>] [--allow-lan] [--system-proxy] [--daemon [--log-file <路径>]]\n\n  --port          覆盖 PORT 环境变量（默认 7897）\n  --allow-lan     允许 IP 环境变量绑定非 loopback 地址\n  --system-proxy  启动时按本地配置连接内核，并开启系统代理（TUN 开启时拒绝）\n  --daemon        后台启动，等待 HTTP 服务就绪后退出\n  --log-file      后台日志追加路径（默认 kitty-pro-web.log）\n  -h, --help      显示帮助\n\nIP 环境变量指定绑定 IP（默认 127.0.0.1）。绑定非 loopback 需要\n--allow-lan（或 KITTY_PRO_ALLOW_LAN=1），并将直连主机名加入\nKITTY_PRO_ALLOWED_HOSTS（逗号分隔的主机名精确白名单，IP 直连不受限）。\n--daemon 的“就绪”只表示 HTTP 监听已建立；--system-proxy 的内核启动与\n系统代理设置随后在子进程后台完成，失败写入日志。";
 
 /// KITTY_PRO_ALLOW_LAN 开关：仅表示「允许绑定非 loopback 地址」，不等同于
 /// 运行期宽松策略（见 `lan_mode_enabled`）。`--allow-lan` 会写入同名环境变量
@@ -72,12 +72,20 @@ pub fn allowed_host_suffixes() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What `main` needs after the listener address has been resolved.
+pub struct Launch {
+    pub address: SocketAddr,
+    /// `--system-proxy`: connect from the saved profile and point the OS at the core.
+    pub system_proxy: bool,
+}
+
 #[derive(Debug, Default, PartialEq)]
 struct Options {
     port: Option<u16>,
     daemon: bool,
     log_file: Option<PathBuf>,
     allow_lan: bool,
+    system_proxy: bool,
     help: bool,
 }
 
@@ -98,6 +106,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> {
             "-h" | "--help" => options.help = true,
             "--daemon" if !options.daemon => options.daemon = true,
             "--allow-lan" => options.allow_lan = true,
+            "--system-proxy" => options.system_proxy = true,
             "--port" | "--log-file" => {
                 let value = args.next().ok_or_else(|| format!("{text} 缺少参数值"))?;
                 set_value(&mut options, text, value)?;
@@ -165,7 +174,7 @@ fn env_text(name: &str) -> Result<Option<String>, String> {
 /// 环境变量这一步**保留**，因为 `guard::ControlSession::new()` 里的
 /// `lan_mode_enabled()` 读的就是 `IP`：宽松策略必须依据「实际绑定的地址」判定，
 /// 而不是依据调用方传了什么开关。
-pub fn prepare() -> Result<Option<SocketAddr>, String> {
+pub fn prepare() -> Result<Option<Launch>, String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let options = parse(args.clone())?;
     if options.help {
@@ -201,7 +210,10 @@ pub fn prepare() -> Result<Option<SocketAddr>, String> {
         spawn_daemon(&options, &args, addr)?;
         return Ok(None);
     }
-    Ok(Some(addr))
+    Ok(Some(Launch {
+        address: addr,
+        system_proxy: options.system_proxy,
+    }))
 }
 
 pub fn readiness_route() -> Option<(String, String)> {
@@ -401,11 +413,13 @@ mod tests {
                 daemon: true,
                 log_file: Some("a.log".into()),
                 allow_lan: false,
+                system_proxy: false,
                 help: false,
             }
         );
         assert!(options(&["--allow-lan"]).unwrap().allow_lan);
         assert!(options(&["--allow-lan", "--allow-lan"]).unwrap().allow_lan);
+        assert!(options(&["--system-proxy"]).unwrap().system_proxy);
         assert!(options(&["--help"]).unwrap().help);
         assert!(options(&["-h"]).unwrap().help);
         for args in [
@@ -427,12 +441,19 @@ mod tests {
 
     #[test]
     fn daemon_arguments_removed() {
-        let args: Vec<_> = ["--daemon", "--port", "8123", "--log-file", "--daemon"]
-            .map(OsString::from)
-            .into();
+        let args: Vec<_> = [
+            "--daemon",
+            "--system-proxy",
+            "--port",
+            "8123",
+            "--log-file",
+            "--daemon",
+        ]
+        .map(OsString::from)
+        .into();
         assert_eq!(
             child_args(&args).cloned().collect::<Vec<_>>(),
-            ["--port", "8123"].map(OsString::from)
+            ["--system-proxy", "--port", "8123"].map(OsString::from)
         );
         let args = ["--log-file=a.log", "--daemon", "--port=8123"].map(OsString::from);
         assert_eq!(

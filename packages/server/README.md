@@ -9,6 +9,7 @@ under `wasm32`. This binary is where those functions actually run.
 ```sh
 cargo run -p kitty-server -- --port 7897
 KITTY_WEB_DIR=/tmp/site ./target/debug/kitty-pro-web-server --daemon
+./kitty-pro-web-server --system-proxy
 ```
 
 `KITTY_WEB_DIR` is the development escape hatch. A release build has no site
@@ -16,13 +17,24 @@ beside it: the release job packages the page first and then builds this crate
 with `KITTY_WEB_EMBED_DIR` pointing at it, so `build.rs` turns every file into an
 `include_bytes!` table. The resulting executable is the whole web product.
 
+`--system-proxy` is for the headless launch: it reads the saved profile, starts
+the core in mixed-proxy mode if it is not already running, waits for the core to
+report running, then points the operating system's proxy at it. A profile with
+TUN enabled is refused because a service launch has nobody to answer the
+privileged authorization prompt; a failure is logged and leaves the HTTP page
+usable for repair. Under `--daemon`, readiness means the listener is up — this
+startup work continues in the child and is reported in its log.
+SIGTERM is a normal stop: the listener drains, then the managed system proxy is
+disabled and the core is stopped, so `kill <PID>` does not leave a dead proxy.
+
 ## Layout
 
 | File | What |
 | --- | --- |
 | `routes.rs` | The 32 endpoints, and the wire format both halves must agree on |
 | `guard.rs` | Session token, `Host`/`Origin`/`Sec-Fetch-Site` checks. Ported verbatim |
-| `cli.rs` | `--port`/`--daemon`/`--allow-lan`, and the listener address. Ported verbatim |
+| `cli.rs` | `--port`/`--daemon`/`--allow-lan`/`--system-proxy`, and the listener address |
+| `boot.rs` | `--system-proxy`: profile to connection request, then core and OS proxy |
 | `site.rs` | The embedded site, its compression negotiation, and the directory fallback |
 | `build.rs` | Turns `KITTY_WEB_EMBED_DIR` into the embedded file table |
 | `main.rs` | Process start, the TUN helper, listener, router, shutdown |

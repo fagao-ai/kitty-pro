@@ -703,10 +703,13 @@ jobs:
             '' \
             'The browser page is embedded; there is no public/ directory.' \
             '' \
-            'Options: --port PORT, --allow-lan, --daemon [--log-file PATH].' \
+            'Options: --port PORT, --allow-lan, --system-proxy, --daemon [--log-file PATH].' \
+            '--system-proxy connects from the saved profile and enables the system proxy' \
+            'at startup; a profile with TUN enabled is refused (that needs an authorization).' \
             'IP selects the bind address (default 127.0.0.1); a non-loopback' \
             'address needs --allow-lan and KITTY_PRO_ALLOWED_HOSTS.' \
-            'Stop with kill <PID>; --daemon prints it after readiness.' \
+            'Stop with kill <PID>; shutdown disables the managed system proxy.' \
+            '--daemon prints the PID after the listener is ready.' \
             > "$package/README.txt"
           archive="dist/web/${{ matrix.archive_name }}.tar.gz"
           tar -C "$package" -czf "$archive" .

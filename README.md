@@ -163,11 +163,18 @@ rejects any call whose `Origin` does not equal its `Host`.
 KITTY_WEB_EMBED_DIR="/tmp/kitty-web/Kitty Pro" cargo build -p kitty-server
 ./target/debug/kitty-pro-web-server
 # → Kitty Pro 控制面: http://127.0.0.1:7897
+
+# headless launch: connect from the saved profile and enable the system proxy
+./kitty-pro-web-server --system-proxy
 ```
 
 The release archive contains only that executable and a README — no `public/`
 directory. `KITTY_WEB_DIR` still points a development build at an unpackaged
 site, which is useful while changing the page without recompiling the server.
+`--system-proxy` starts the core from the profile before touching the operating
+system, and refuses a profile with TUN on because an unattended launch cannot
+answer its authorization prompt. A failed start is logged; the control page
+stays up.
 
 `--port`, `--daemon`, `--log-file` and `--allow-lan` behave as the deleted Dioxus
 web server had them: binding a non-loopback address needs `--allow-lan` (or

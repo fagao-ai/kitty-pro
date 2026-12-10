@@ -111,7 +111,9 @@ install_en="$(cat <<EOF
 - **Android (arm64 + armv7):** \`Kitty-Pro-arm64-v8a-armeabi-v7a-${version}.apk\`
 - **Web server (Linux x86_64):** \`Kitty-Pro-web-linux-x86_64.tar.gz\` — one
   self-contained binary with the browser page embedded; unzip, run
-  \`./kitty-pro-web-server\`, open \`http://127.0.0.1:7897/\`
+  \`./kitty-pro-web-server\`, open \`http://127.0.0.1:7897/\`. Add
+  \`--system-proxy\` to connect from the saved profile and enable the system
+  proxy at startup
 - **Web server (macOS Apple Silicon):** \`Kitty-Pro-web-macos-aarch64.tar.gz\`
 
 Every package has a matching \`.sha256\` sidecar; verify it before the first run.
@@ -130,7 +132,8 @@ install_zh="$(cat <<EOF
 - **Android（arm64 + armv7）：** \`Kitty-Pro-arm64-v8a-armeabi-v7a-${version}.apk\`
 - **Web 服务端（Linux x86_64）：** \`Kitty-Pro-web-linux-x86_64.tar.gz\` ——
   浏览器页面已嵌入单个可执行文件；解压后执行 \`./kitty-pro-web-server\`，
-  浏览器打开 \`http://127.0.0.1:7897/\`
+  浏览器打开 \`http://127.0.0.1:7897/\`。加 \`--system-proxy\` 可在启动时
+  按已保存配置连接并开启系统代理
 - **Web 服务端（macOS Apple 芯片）：** \`Kitty-Pro-web-macos-aarch64.tar.gz\`
 
 每个安装包都附带同名 \`.sha256\` 校验文件，首次运行前请先校验。macOS 构建仅做

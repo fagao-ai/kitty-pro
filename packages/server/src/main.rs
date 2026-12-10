@@ -13,6 +13,7 @@
 //! hosted anywhere else could never call the API: same origin is what the security
 //! model assumes.
 
+mod boot;
 mod cli;
 mod guard;
 mod routes;
@@ -54,14 +55,15 @@ fn dispatch_tun_helper() {
 fn main() {
     dispatch_tun_helper();
 
-    let address = match cli::prepare() {
-        Ok(Some(address)) => address,
+    let launch = match cli::prepare() {
+        Ok(Some(launch)) => launch,
         Ok(None) => return,
         Err(error) => {
             eprintln!("错误: {error}");
             std::process::exit(2);
         }
     };
+    let address = launch.address;
 
     // A run that died before it could clean up leaves the OS pointing at a listener
     // that no longer exists; clear it before this process starts claiming that port.
@@ -71,26 +73,74 @@ fn main() {
     let router = build_router(session, Site::discover());
 
     let runtime = tokio::runtime::Runtime::new().expect("a tokio runtime");
-    runtime.block_on(async move {
+    let boot_task = runtime.block_on(async move {
         let listener = tokio::net::TcpListener::bind(address)
             .await
             .unwrap_or_else(|error| panic!("无法监听 {address}: {error}"));
         println!("Kitty Pro 控制面: http://{address}");
+        let boot_task = if launch.system_proxy {
+            Some(tokio::spawn(async move {
+                match boot::connect_and_enable_system_proxy().await {
+                    Ok(()) => println!("[kitty-pro] 已按 --system-proxy 开启系统代理"),
+                    Err(error) => {
+                        eprintln!("[kitty-pro] --system-proxy 启动失败: {error}")
+                    }
+                }
+            }))
+        } else {
+            None
+        };
         axum::serve(listener, router)
             .with_graceful_shutdown(shutdown_signal())
             .await
             .expect("the web server stopped unexpectedly");
+        boot_task
     });
 
-    // Normal shutdown only. A SIGKILL still cannot clean up, which is what the
-    // sentinel above exists to recover from.
+    // The boot task may still be inside a core start when SIGTERM arrives. Let it
+    // finish before cleanup: aborting it could drop the future after the core is
+    // up but before the proxy is set, and a later write would then re-enable a
+    // proxy the cleanup had just removed.
+    if let Some(task) = boot_task {
+        if let Err(error) = runtime.block_on(task) {
+            eprintln!("[kitty-pro] --system-proxy 启动任务异常结束: {error}");
+        }
+    }
+
+    // Shutdown paths we can handle (Ctrl-C, SIGTERM). A SIGKILL still cannot clean
+    // up, which is what the sentinel above exists to recover from.
     if let Err(error) = api::shutdown_native_runtime() {
         eprintln!("退出前清理本机运行时失败: {error}");
     }
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    // A service manager and the README's `kill <PID>` both send SIGTERM, not the
+    // terminal's Ctrl-C. The HTTP listener can stop either way, but the cleanup
+    // after it is what removes the managed system proxy; letting SIGTERM kill the
+    // process outright would leave the machine pointing at a dead loopback port
+    // until the next start notices the sentinel.
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(error) => {
+                eprintln!("[kitty-pro] 无法监听 SIGTERM，只能等待 Ctrl-C: {error}");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[cfg(test)]
