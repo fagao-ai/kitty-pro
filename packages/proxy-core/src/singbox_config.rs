@@ -238,8 +238,13 @@ pub fn build_singbox_config(request: &ConnectionRequest, options: &SingBoxOption
         (TunnelMode::Global | TunnelMode::Direct, _) => Vec::new(),
     };
     let (dns, subscription_dns) = build_dns_config(request);
+    // Never hand default outbound resolution to the `local` DNS transport:
+    // macOS's resolver can return the system proxy for a hostname, sending
+    // that DNS request back through the same mixed listener and failing the
+    // direct dial. The encrypted bootstrap server bypasses the mixed
+    // listener by IP and is safe in every mode.
     let default_domain_resolver = if request.mode == TunnelMode::Direct {
-        "dns-direct"
+        "dns-bootstrap"
     } else if subscription_dns {
         "dns-subscription"
     } else {
@@ -1252,7 +1257,7 @@ vless://11111111-1111-1111-1111-111111111111@vl.example.com:443?type=ws&security
             if mode == TunnelMode::Direct {
                 assert_eq!(config["dns"]["final"], "dns-direct");
                 assert_eq!(config["dns"]["servers"].as_array().map(Vec::len), Some(1));
-                assert_eq!(config["route"]["default_domain_resolver"], "dns-direct");
+                assert_eq!(config["route"]["default_domain_resolver"], "dns-bootstrap");
             } else {
                 assert_eq!(config["dns"]["final"], "dns-proxy");
                 assert_eq!(config["dns"]["servers"].as_array().map(Vec::len), Some(3));
