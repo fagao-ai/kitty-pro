@@ -850,7 +850,11 @@ jobs:
       # tested. It prints the directory to point KOTLIN_HOME at, and nothing else.
       - name: Install the Kotlin compiler
         shell: bash
-        run: echo "KOTLIN_HOME=$(./scripts/install-kotlinc.sh)" >> "$GITHUB_ENV"
+        run: |
+          set -euo pipefail
+          kotlin_home="$(./scripts/install-kotlinc.sh)"
+          test -n "$kotlin_home"
+          echo "KOTLIN_HOME=$kotlin_home" >> "$GITHUB_ENV"
 
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@v2

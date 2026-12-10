@@ -9,9 +9,12 @@
 #
 # The jars come from Maven Central rather than the GitHub release archive: the compiler ships
 # there as ordinary artifacts, and only the modules `K2JVMCompiler` actually loads are
-# fetched. `MAVEN_CENTRAL` overrides the repository for a mirror — measured from this
-# machine, repo1.maven.org runs at ~0.3 MB/s and maven.aliyun.com at ~3.4 MB/s, which is the
-# difference between a job that finishes and one that hits its timeout.
+# fetched. `MAVEN_CENTRAL` overrides the first repository for a mirror. A shared CI runner
+# can be rate-limited (429) by one Maven host while another serves the same immutable
+# artifacts, so the download tries a small fallback list rather than failing the whole job on
+# the first host's answer. Measured from this machine, repo1.maven.org runs at ~0.3 MB/s and
+# maven.aliyun.com at ~3.4 MB/s, which is the difference between a job that finishes and one
+# that hits its timeout.
 #
 # Files land WITHOUT a version suffix, which is not cosmetic: `build-android.sh` names
 # `$kotlin_lib/kotlin-stdlib.jar` outright and passes it to d8, and puts `$kotlin_lib/*` on
@@ -41,7 +44,19 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-repo="${MAVEN_CENTRAL:-https://repo1.maven.org/maven2}"
+if [[ -n "${MAVEN_CENTRAL:-}" ]]; then
+    repos=("$MAVEN_CENTRAL")
+else
+    repos=("https://repo1.maven.org/maven2")
+fi
+# The two published mirrors of Maven Central used by this project. They are only
+# tried after the configured/first repository fails, so an explicit
+# `MAVEN_CENTRAL` remains an override rather than being silently bypassed when it
+# is healthy.
+repos+=(
+    "https://maven-central.storage-download.googleapis.com/maven2"
+    "https://maven.aliyun.com/repository/central"
+)
 lib="$into/lib"
 
 # `local-name:maven-path`. The path is spelled out in full rather than assembled from the
@@ -97,10 +112,19 @@ for entry in "${artifacts[@]}"; do
     # rediscover the files it has. A truncated jar is caught by the compiler check below,
     # which is the reason it exists, rather than by a size test here.
     [[ -s $jar ]] && continue
-    url="$repo/$path"
-    echo "fetching $url" >&2
-    if ! curl -fsSL --retry 3 --retry-delay 2 -o "$jar.part" "$url"; then
-        echo "could not fetch $url" >&2
+    fetched=false
+    for repo in "${repos[@]}"; do
+        url="$repo/$path"
+        echo "fetching $url" >&2
+        if curl -fsSL --retry 3 --retry-delay 2 -o "$jar.part" "$url"; then
+            fetched=true
+            break
+        fi
+        echo "could not fetch $url; trying the next repository" >&2
+        rm -f "$jar.part"
+    done
+    if [[ $fetched != true ]]; then
+        echo "could not fetch $name-$version.jar from any configured Maven repository" >&2
         exit 1
     fi
     mv "$jar.part" "$jar"
