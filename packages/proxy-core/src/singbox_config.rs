@@ -323,6 +323,22 @@ fn build_dns_config(request: &ConnectionRequest) -> (Value, bool) {
         }));
     }
     if request.mode == TunnelMode::Direct {
+        // The default outbound may still need a hostname resolved, and it
+        // must not do so through the `local` transport that started the
+        // system-proxy loop. Always provide the IP-addressed bootstrap server,
+        // even though direct-mode final DNS remains `local` for routed
+        // queries.
+        servers.push(json!({
+            "type": "https",
+            "tag": "dns-bootstrap",
+            "server": PROXY_ENDPOINT_DNS_SERVER,
+            "server_port": 443,
+            "path": "/dns-query",
+            "tls": {
+                "enabled": true,
+                "server_name": PROXY_ENDPOINT_DNS_SERVER_NAME,
+            },
+        }));
         let mut dns = json!({
             "servers": servers,
             "final": "dns-direct",
@@ -1256,7 +1272,7 @@ vless://11111111-1111-1111-1111-111111111111@vl.example.com:443?type=ws&security
                 .is_some_and(Vec::is_empty));
             if mode == TunnelMode::Direct {
                 assert_eq!(config["dns"]["final"], "dns-direct");
-                assert_eq!(config["dns"]["servers"].as_array().map(Vec::len), Some(1));
+                assert_eq!(config["dns"]["servers"].as_array().map(Vec::len), Some(2));
                 assert_eq!(config["route"]["default_domain_resolver"], "dns-bootstrap");
             } else {
                 assert_eq!(config["dns"]["final"], "dns-proxy");
@@ -1504,7 +1520,7 @@ vless://11111111-1111-1111-1111-111111111111@vl.example.com:443?type=ws&security
         request.mode = TunnelMode::Direct;
         let config = build_singbox_config(&request, &options);
         assert_eq!(config["dns"]["final"], "dns-direct");
-        assert_eq!(config["dns"]["servers"].as_array().map(Vec::len), Some(1));
+        assert_eq!(config["dns"]["servers"].as_array().map(Vec::len), Some(2));
         assert_eq!(config["experimental"]["cache_file"]["enabled"], true);
         assert_eq!(config["experimental"]["cache_file"]["store_fakeip"], false);
         assert!(config["dns"].get("independent_cache").is_none());
