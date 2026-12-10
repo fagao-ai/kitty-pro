@@ -1,8 +1,8 @@
 name: Build release packages
 
 # Three channels are published, all from the one NSH crate: the desktop app, the
-# self-hosted web server (the WebAssembly page beside the native process that runs
-# the core for it), and the Android APK.
+# self-hosted web server (the WebAssembly page embedded in the native process that
+# runs the core for it), and the Android APK.
 #
 # The asset NAMES are load-bearing, not cosmetics: `proxy_core::update` picks the
 # one asset a user may install out of the file name alone — its kind (`web`,
@@ -485,9 +485,10 @@ jobs:
           retention-days: 14
 
   # The self-hosted web control surface: the WebAssembly page `nsh package` builds
-  # from the same crate, beside the native process that runs the core on its behalf.
-  # A browser cannot load a Go archive, so both halves ship together and must be
-  # built on the machine that will run them — hence a matrix rather than one archive.
+  # from the same crate, compiled into the native process that runs the core on its
+  # behalf. A browser cannot load a Go archive, so both halves ship together — in
+  # one executable, with no `public/` directory to lose — and must be built on the
+  # machine that will run them, hence a matrix rather than one archive.
   web:
     name: Web | ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -652,12 +653,25 @@ jobs:
       - name: Build the server and the page
         shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
           log="$RUNNER_TEMP/kitty-pro-web-${{ matrix.id }}.log"
           if ! {
-              cargo build --locked --release -p kitty-server
+              # Package first: the server build embeds this directory. Building
+              # the old way produced a binary that needed `public/` beside it,
+              # which is the packaging shape this channel is retiring.
+              mkdir -p "$GITHUB_WORKSPACE/dist/web/site"
               (cd packages/nsh-app && nsh package --target web \
                   -o "$GITHUB_WORKSPACE/dist/web/site")
+              site=""
+              for candidate in "$GITHUB_WORKSPACE"/dist/web/site/*; do
+                  if [[ -f "$candidate/index.html" ]]; then
+                      site="$candidate"
+                      break
+                  fi
+              done
+              test -n "$site"
+              KITTY_WEB_EMBED_DIR="$site" \
+                  cargo build --locked --release -p kitty-server
           } 2>&1 | tee "$log"; then
             {
               echo "### Web ${{ matrix.name }} build failure"
@@ -669,32 +683,25 @@ jobs:
             exit 1
           fi
 
-      # The two halves are one product: `main.rs` resolves the site as `public/`
-      # beside the executable, so an archive that put them anywhere else serves no
-      # page while still binding the port.
+      # The page is inside the executable. Nothing else belongs in the archive:
+      # a `public/` directory here would mean the release was built before the
+      # package, and the verification below would catch it.
       - name: Assemble Web archive
         shell: bash
         run: |
           set -euo pipefail
           server="target/release/kitty-pro-web-server"
           test -x "$server"
-          # The packaged directory is named after the app, so find it rather than
-          # hard-coding "Kitty Pro": a rename would otherwise ship an archive with
-          # no page in it, which is the failure this job exists to catch.
-          site=""
-          for candidate in dist/web/site/*; do
-              [[ -f "$candidate/index.html" ]] && site="$candidate" && break
-          done
-          test -n "$site"
           package="dist/web/package"
           mkdir -p "$package"
           cp "$server" "$package/kitty-pro-web-server"
-          cp -R "$site" "$package/public"
           printf '%s\n' \
-            'Kitty Pro web control surface.' \
+            'Kitty Pro web control surface. This is one self-contained binary.' \
             '' \
             'Run: ./kitty-pro-web-server' \
             'Then open http://127.0.0.1:7897/ in a browser.' \
+            '' \
+            'The browser page is embedded; there is no public/ directory.' \
             '' \
             'Options: --port PORT, --allow-lan, --daemon [--log-file PATH].' \
             'IP selects the bind address (default 127.0.0.1); a non-loopback' \
@@ -704,8 +711,10 @@ jobs:
           archive="dist/web/${{ matrix.archive_name }}.tar.gz"
           tar -C "$package" -czf "$archive" .
 
-      # An archive whose page cannot be found by the binary's own rule is worse than
-      # no archive: the server starts, binds, and serves nothing.
+      # An archive whose page cannot be found by the binary is worse than no archive:
+      # the server starts, binds, and serves nothing. Run the extracted binary on a
+      # scratch profile, with no KITTY_WEB_DIR and no public/ beside it, and require
+      # the embedded shell to answer.
       - name: Verify Web archive
         shell: bash
         run: |
@@ -714,16 +723,46 @@ jobs:
           mkdir -p "$check"
           tar -xzf "dist/web/${{ matrix.archive_name }}.tar.gz" -C "$check"
           test -x "$check/kitty-pro-web-server"
-          test -f "$check/public/index.html"
-          # `find -quit`, not `ls | grep -q`: grep stops at its first match and
-          # leaves `ls` writing into a closed pipe, and under `pipefail` that
-          # SIGPIPE fails the step on the exact archive this step exists to approve.
-          wasm="$(find "$check/public" -maxdepth 1 -type f -name '*.wasm' -print -quit)"
-          [[ -n $wasm ]] || {
-            echo "the page carries no WebAssembly, so it can never render" >&2
+          test ! -e "$check/public"
+
+          profile="$RUNNER_TEMP/kitty-pro-web-profile"
+          mkdir -p "$profile"
+          unset KITTY_WEB_DIR
+          port="$(python3 -c \
+            'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+          log="$RUNNER_TEMP/kitty-pro-web-server.log"
+          index="$RUNNER_TEMP/kitty-pro-web-index.html"
+          server_pid=""
+          cleanup() {
+            if [[ -n "$server_pid" ]]; then
+              kill "$server_pid" 2>/dev/null || true
+              wait "$server_pid" 2>/dev/null || true
+            fi
+          }
+          trap cleanup EXIT
+          KITTY_PROFILE_DIR="$profile" "$check/kitty-pro-web-server" \
+            --port "$port" >"$log" 2>&1 &
+          server_pid=$!
+          answered=false
+          for _ in $(seq 1 40); do
+            if curl -fsS "http://127.0.0.1:$port/" >"$index" 2>/dev/null; then
+              answered=true
+              break
+            fi
+            kill -0 "$server_pid" 2>/dev/null || break
+            sleep 0.25
+          done
+          if ! $answered; then
+            echo "the extracted binary did not serve its embedded page:" >&2
+            tail -n 40 "$log" >&2 || true
+            exit 1
+          fi
+          grep -qi '<!doctype html' "$index" || {
+            echo "the embedded page did not answer with an HTML shell" >&2
+            head -c 400 "$index" >&2
             exit 1
           }
-          echo "site: $(basename "$wasm")"
+          echo "embedded page: $(wc -c <"$index") bytes of index.html"
 
       - name: Create Web checksum
         shell: bash

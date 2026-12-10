@@ -58,14 +58,16 @@ done
 [[ -n "$web_dir" ]] || die "no packaged site under $site (run it without --site)"
 
 server="$root/target/debug/kitty-pro-web-server"
-if [[ ! -x $server ]]; then
-    step "cargo build -p kitty-server"
-    (cd "$root" && cargo build -p kitty-server >/dev/null)
-fi
+step "cargo build -p kitty-server with the page embedded"
+# Rebuild even if a server exists: the page is a compile-time input, so a binary
+# built for another site (or without one) must not be able to pass this test.
+(cd "$root" && KITTY_WEB_EMBED_DIR="$web_dir" cargo build -p kitty-server >/dev/null)
 
 mkdir -p "$profile"
 export KITTY_PROFILE_DIR="$profile"
-export KITTY_WEB_DIR="$web_dir"
+# Deliberately not KITTY_WEB_DIR: this run proves the binary serves the page it
+# carries, exactly as the release archive does.
+unset KITTY_WEB_DIR
 log="$root/target/e2e-server.log"
 
 # On any exit, including an assertion failing inside the browser test.

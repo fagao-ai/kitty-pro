@@ -11,6 +11,11 @@ cargo run -p kitty-server -- --port 7897
 KITTY_WEB_DIR=/tmp/site ./target/debug/kitty-pro-web-server --daemon
 ```
 
+`KITTY_WEB_DIR` is the development escape hatch. A release build has no site
+beside it: the release job packages the page first and then builds this crate
+with `KITTY_WEB_EMBED_DIR` pointing at it, so `build.rs` turns every file into an
+`include_bytes!` table. The resulting executable is the whole web product.
+
 ## Layout
 
 | File | What |
@@ -18,7 +23,9 @@ KITTY_WEB_DIR=/tmp/site ./target/debug/kitty-pro-web-server --daemon
 | `routes.rs` | The 32 endpoints, and the wire format both halves must agree on |
 | `guard.rs` | Session token, `Host`/`Origin`/`Sec-Fetch-Site` checks. Ported verbatim |
 | `cli.rs` | `--port`/`--daemon`/`--allow-lan`, and the listener address. Ported verbatim |
-| `main.rs` | Process start, the TUN helper, listener, static site, shutdown |
+| `site.rs` | The embedded site, its compression negotiation, and the directory fallback |
+| `build.rs` | Turns `KITTY_WEB_EMBED_DIR` into the embedded file table |
+| `main.rs` | Process start, the TUN helper, listener, router, shutdown |
 
 `guard.rs` and `cli.rs` came out of the deleted `packages/web` unchanged apart from
 module paths, and they carry their own 27 tests — 19 from the old `main.rs`, 8 from
@@ -47,3 +54,7 @@ followed by `Router::fallback(shell)` silently discards `assets` — both assign
 `catch_all_fallback`, and the later call wins. `a_real_asset_is_served_from_disk…`
 is the test that would notice, and it is the only one: every other response still
 looks correct when the asset server stops running.
+
+The embedded site has its own `an_embedded_site_answers_the_shell_and_its_assets…`
+test, so the release shape is exercised without depending on a packaged directory
+in the test environment.

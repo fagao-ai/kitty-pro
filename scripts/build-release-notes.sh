@@ -109,8 +109,8 @@ install_en="$(cat <<EOF
 - **Windows (x86_64):** \`Kitty-Pro-windows-x86_64.zip\`
 - **Linux (x86_64):** \`Kitty-Pro-linux-x86_64.tar.gz\`
 - **Android (arm64 + armv7):** \`Kitty-Pro-arm64-v8a-armeabi-v7a-${version}.apk\`
-- **Web server (Linux x86_64):** \`Kitty-Pro-web-linux-x86_64.tar.gz\` — the
-  browser page plus the process that runs the core for it; unzip, run
+- **Web server (Linux x86_64):** \`Kitty-Pro-web-linux-x86_64.tar.gz\` — one
+  self-contained binary with the browser page embedded; unzip, run
   \`./kitty-pro-web-server\`, open \`http://127.0.0.1:7897/\`
 - **Web server (macOS Apple Silicon):** \`Kitty-Pro-web-macos-aarch64.tar.gz\`
 
@@ -129,7 +129,7 @@ install_zh="$(cat <<EOF
 - **Linux（x86_64）：** \`Kitty-Pro-linux-x86_64.tar.gz\`
 - **Android（arm64 + armv7）：** \`Kitty-Pro-arm64-v8a-armeabi-v7a-${version}.apk\`
 - **Web 服务端（Linux x86_64）：** \`Kitty-Pro-web-linux-x86_64.tar.gz\` ——
-  浏览器页面与替它运行核心的进程一起打包；解压后执行 \`./kitty-pro-web-server\`，
+  浏览器页面已嵌入单个可执行文件；解压后执行 \`./kitty-pro-web-server\`，
   浏览器打开 \`http://127.0.0.1:7897/\`
 - **Web 服务端（macOS Apple 芯片）：** \`Kitty-Pro-web-macos-aarch64.tar.gz\`
 

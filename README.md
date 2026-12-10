@@ -149,20 +149,25 @@ The app links and calls the same `singbox` Rust API in its own process.
 
 ## Run as a web control surface
 
-A browser cannot load a Go archive or raise a TUN interface, so the web build is
-two halves: a native process that owns the proxy and answers `/api/*`, and the
-NSH site served next to it from the same listener. Serving both from one port is
-required, not a preference — the request guard rejects any call whose `Origin`
-does not equal its `Host`.
+A browser cannot load a Go archive or raise a TUN interface, so the web build
+still has two layers: a native process that owns the proxy and answers `/api/*`,
+and the NSH site compiled into that process and served from the same listener.
+Serving both from one port is required, not a preference — the request guard
+rejects any call whose `Origin` does not equal its `Host`.
 
 ```sh
 # 1. the interface
 (cd packages/nsh-app && nsh package --target web -o /tmp/kitty-web)
 
-# 2. the process that runs the proxy, pointed at the site just built
-KITTY_WEB_DIR="/tmp/kitty-web/Kitty Pro" ./target/debug/kitty-pro-web-server
+# 2. a single binary with that page embedded
+KITTY_WEB_EMBED_DIR="/tmp/kitty-web/Kitty Pro" cargo build -p kitty-server
+./target/debug/kitty-pro-web-server
 # → Kitty Pro 控制面: http://127.0.0.1:7897
 ```
+
+The release archive contains only that executable and a README — no `public/`
+directory. `KITTY_WEB_DIR` still points a development build at an unpackaged
+site, which is useful while changing the page without recompiling the server.
 
 `--port`, `--daemon`, `--log-file` and `--allow-lan` behave as the deleted Dioxus
 web server had them: binding a non-loopback address needs `--allow-lan` (or
@@ -179,13 +184,13 @@ build posts to `/api/*`. No screen knows which side it is on — the signatures,
 including the error type, are the same on both.
 
 `scripts/e2e-web.sh` proves it in a real browser rather than only by unit test:
-it packages the site, starts a server on a scratch `KITTY_PROFILE_DIR`, drives
-Chrome over the DevTools protocol (Node's own `WebSocket`, so nothing to
-install), and fails unless the overview shows the server's own answers — the
-core's `EMBEDDED · 1.13.14`, this machine's actual system-proxy setting — unless
-a write made inside the page round-trips through `POST /api/profile` with the
-session cookie attached, and unless the resulting `profile.json` on disk holds
-what the page saved. No console errors.
+it packages the site, builds it into the server, starts that binary on a scratch
+`KITTY_PROFILE_DIR`, drives Chrome over the DevTools protocol (Node's own
+`WebSocket`, so nothing to install), and fails unless the overview shows the
+server's own answers — the core's `EMBEDDED · 1.13.14`, this machine's actual
+system-proxy setting — unless a write made inside the page round-trips through
+`POST /api/profile` with the session cookie attached, and unless the resulting
+`profile.json` on disk holds what the page saved. No console errors.
 
 ## Run on a phone
 
@@ -294,9 +299,10 @@ NSH crate, each with a `.sha256` sidecar:
   carrying both ARM ABIs, built by `scripts/build-android.sh` and signed with the
   release keystore in the repository's `ANDROID_KEYSTORE_*` secrets
 - **Web server**: `Kitty-Pro-web-linux-x86_64.tar.gz` and
-  `Kitty-Pro-web-macos-aarch64.tar.gz`, each holding the browser page beside the
-  native process that runs the core for it — a browser cannot load a Go archive,
-  so the two halves ship together and are built on the machine that runs them
+  `Kitty-Pro-web-macos-aarch64.tar.gz`, each holding one self-contained binary
+  with the browser page embedded at build time — a browser cannot load a Go
+  archive, so the two halves ship together and are built on the machine that
+  runs them
 
 Run the workflow manually from the repository's **Actions** page, or push a tag
 such as `v1.0.14`; a `v*` tag also creates the GitHub Release and attaches the

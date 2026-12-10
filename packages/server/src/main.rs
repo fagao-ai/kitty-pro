@@ -4,8 +4,9 @@
 //! necessarily two halves — the NSH app compiled to WebAssembly, and this native
 //! process that owns `api`, `proxy-core` and `singbox` and answers `/api/*`. That is
 //! the shape the deleted Dioxus `packages/web` had; what changed is only who serves
-//! the page, which is now `nsh package --target web` writing a static directory that
-//! this binary serves beside the API.
+//! the page. A release build compiles the `nsh package --target web` output into this
+//! executable, so the web product is one file; a development run may point
+//! `KITTY_WEB_DIR` at a directory instead.
 //!
 //! Serving both from one listener is not a packaging preference. The guard in
 //! `guard.rs` rejects a request whose `Origin` does not equal its `Host`, so a page
@@ -15,6 +16,7 @@
 mod cli;
 mod guard;
 mod routes;
+mod site;
 
 use axum::{
     extract::State,
@@ -26,28 +28,11 @@ use axum::{
     Router,
 };
 use guard::ControlSession;
+use site::Site;
 use std::{path::PathBuf, sync::Arc};
 use tower_http::services::ServeDir;
 
 const DEFAULT_WEB_PORT: &str = "7897";
-
-/// Where `nsh package --target web` left the site.
-///
-/// Resolved next to the executable because the release archive unpacks to a directory
-/// the user chooses; `KITTY_WEB_DIR` overrides it for a layout that installs the assets
-/// elsewhere. Deliberately not baked in at compile time — a `env!("CARGO_MANIFEST_DIR")`
-/// default would name a build machine.
-fn site_directory() -> PathBuf {
-    if let Some(dir) = std::env::var_os("KITTY_WEB_DIR") {
-        return PathBuf::from(dir);
-    }
-    let executable = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
-    executable
-        .parent()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("public")
-}
 
 /// Run the privileged TUN helper when these are its arguments.
 ///
@@ -83,7 +68,7 @@ fn main() {
     api::cleanup_stale_system_proxy_sentinel();
 
     let session = ControlSession::new().expect("control session token should be generated");
-    let router = build_router(session, Arc::new(site_directory()));
+    let router = build_router(session, Site::discover());
 
     let runtime = tokio::runtime::Runtime::new().expect("a tokio runtime");
     runtime.block_on(async move {
@@ -152,7 +137,7 @@ mod tests {
     }
 }
 
-fn build_router(session: ControlSession, site: Arc<PathBuf>) -> Router {
+fn build_router(session: ControlSession, site: Site) -> Router {
     // The shell is ServeDir's *own* fallback, so a real file wins and only a miss
     // consults it. Not the router's: `Router::fallback_service(assets)` followed by
     // `Router::fallback(shell)` silently discards `assets` — the second call
@@ -160,11 +145,6 @@ fn build_router(session: ControlSession, site: Arc<PathBuf>) -> Router {
     // URL and still pass everything except the asset test below. (Here the type
     // system happens to catch it too, because the shell needs the site state; the
     // trap is live for any router whose fallback shares the state type.)
-    let assets = ServeDir::new(site.as_ref().clone())
-        .precompressed_br()
-        .precompressed_gzip()
-        .fallback(serve_shell.with_state(site));
-
     let mut router = Router::new().merge(routes::router());
     // `--daemon`'s parent polls this to learn the listener is live. It exists only in
     // the child, where the token environment variable is set, and it answers before
@@ -172,12 +152,20 @@ fn build_router(session: ControlSession, site: Arc<PathBuf>) -> Router {
     if let Some((path, token)) = cli::readiness_route() {
         router = router.route(&path, get(move || async move { token }));
     }
-    router
-        .fallback_service(assets)
-        .layer(middleware::from_fn_with_state(
-            session,
-            guard::control_session_guard,
-        ))
+    let router = match site {
+        Site::Embedded(site) => router.fallback_service(site::serve_embedded.with_state(site)),
+        Site::Directory(site) => {
+            let assets = ServeDir::new(site.as_ref().clone())
+                .precompressed_br()
+                .precompressed_gzip()
+                .fallback(serve_shell.with_state(site));
+            router.fallback_service(assets)
+        }
+    };
+    router.layer(middleware::from_fn_with_state(
+        session,
+        guard::control_session_guard,
+    ))
 }
 
 /// Whether a path is a file that is genuinely missing rather than an app route.
@@ -202,7 +190,7 @@ fn names_a_file(path: &str) -> bool {
 ///
 /// `starts_with("/api/")` alone leaves `/api` outside, which is exactly the request a
 /// mistyped base URL produces — and it would be answered with the shell.
-fn in_api_namespace(path: &str) -> bool {
+pub(crate) fn in_api_namespace(path: &str) -> bool {
     path == "/api" || path.starts_with("/api/")
 }
 
@@ -234,7 +222,7 @@ async fn serve_shell(State(site): State<Arc<PathBuf>>, uri: Uri) -> Response {
 /// Both are "the thing you named is not here", and neither should get HTML: a
 /// client that probes `/api/<typo>` and receives a page reports a parse error
 /// instead of the truth, and a missing `.wasm` served as the shell is worse still.
-fn resource_missing(path: &str) -> Response {
+pub(crate) fn resource_missing(path: &str) -> Response {
     let message = if path.starts_with("/api/") {
         format!("没有这个接口: {path}")
     } else {
@@ -251,18 +239,27 @@ fn resource_missing(path: &str) -> Response {
 /// A site on disk, so asset serving is tested against real files rather than a
 /// stub that would agree to anything.
 #[cfg(test)]
-fn test_site() -> std::sync::Arc<std::path::PathBuf> {
+fn test_site() -> Site {
     use std::fs;
-    let dir = std::env::temp_dir().join(format!("kitty-server-test-{}", std::process::id()));
-    fs::create_dir_all(dir.join("icons")).expect("a site directory");
-    fs::write(
-        dir.join("index.html"),
-        "<!doctype html><title>Kitty Pro test shell</title>",
-    )
-    .expect("a shell");
-    fs::write(dir.join("nsh.abc123.wasm"), b"\0asm fake").expect("an asset");
-    fs::write(dir.join("icons/32.def456.png"), b"png-bytes").expect("an icon");
-    std::sync::Arc::new(dir)
+    use std::sync::{Arc, OnceLock};
+
+    // The integration tests run in parallel, and each call used to rewrite the same
+    // process-wide directory. A read landing between truncate and write saw an empty
+    // asset even though ServeDir was working. Build the fixture once instead.
+    static SITE: OnceLock<Arc<std::path::PathBuf>> = OnceLock::new();
+    let dir = SITE.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("kitty-server-test-{}", std::process::id()));
+        fs::create_dir_all(dir.join("icons")).expect("a site directory");
+        fs::write(
+            dir.join("index.html"),
+            "<!doctype html><title>Kitty Pro test shell</title>",
+        )
+        .expect("a shell");
+        fs::write(dir.join("nsh.abc123.wasm"), b"\0asm fake").expect("an asset");
+        fs::write(dir.join("icons/32.def456.png"), b"png-bytes").expect("an icon");
+        Arc::new(dir)
+    });
+    Site::Directory(Arc::clone(dir))
 }
 
 #[cfg(test)]
@@ -277,8 +274,39 @@ mod integration_tests {
         build_router(ControlSession::for_test(TOKEN), test_site())
     }
 
+    const EMBEDDED_FILES: &[site::EmbeddedFile] = &[
+        site::EmbeddedFile {
+            path: "index.html",
+            bytes: b"<!doctype html><title>Embedded shell</title>",
+        },
+        site::EmbeddedFile {
+            path: "nsh.abc123.wasm",
+            bytes: b"\0asm embedded",
+        },
+        site::EmbeddedFile {
+            path: "nsh.abc123.wasm.br",
+            bytes: b"compressed wasm",
+        },
+    ];
+
+    fn embedded_router() -> Router {
+        build_router(
+            ControlSession::for_test(TOKEN),
+            site::Site::Embedded(site::EmbeddedSite {
+                files: EMBEDDED_FILES,
+            }),
+        )
+    }
+
     async fn send(request: axum::http::Request<axum::body::Body>) -> (StatusCode, String) {
-        let response = router().oneshot(request).await.expect("the router answers");
+        send_with(router(), request).await
+    }
+
+    async fn send_with(
+        router: Router,
+        request: axum::http::Request<axum::body::Body>,
+    ) -> (StatusCode, String) {
+        let response = router.oneshot(request).await.expect("the router answers");
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
             .await
@@ -360,5 +388,60 @@ mod integration_tests {
         let (status, body) = send(authorized(request(&Method::GET, "/gone.wasm"))).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(body.starts_with('{'), "JSON, not HTML: {body}");
+    }
+
+    #[tokio::test]
+    async fn an_embedded_site_answers_the_shell_and_its_assets_with_no_directory() {
+        let (status, body) = send_with(
+            embedded_router(),
+            authorized(request(&Method::GET, "/nsh.abc123.wasm")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body, "\0asm embedded",
+            "the compiled-in file, not the shell"
+        );
+
+        let (status, body) = send_with(
+            embedded_router(),
+            authorized(request(&Method::GET, "/settings")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Embedded shell"), "{body}");
+
+        let (status, body) = send_with(
+            embedded_router(),
+            authorized(request(&Method::GET, "/gone.wasm")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.starts_with('{'), "JSON, not HTML: {body}");
+    }
+
+    #[tokio::test]
+    async fn an_embedded_site_serves_a_precompressed_asset_and_names_the_encoding() {
+        let mut request = authorized(request(&Method::GET, "/nsh.abc123.wasm"));
+        request
+            .headers_mut()
+            .insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br"));
+        let response = embedded_router()
+            .oneshot(request)
+            .await
+            .expect("the router answers");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_ENCODING),
+            Some(&HeaderValue::from_static("br"))
+        );
+        assert_eq!(
+            response.headers().get(header::VARY),
+            Some(&HeaderValue::from_static("accept-encoding"))
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("a readable body");
+        assert_eq!(&bytes[..], b"compressed wasm");
     }
 }

@@ -2540,6 +2540,8 @@ dependencies = [
  "getrandom 0.3.4",
  "http-body-util",
  "libc",
+ "mime_guess",
+ "percent-encoding",
  "proxy-core",
  "serde",
  "serde_json",
