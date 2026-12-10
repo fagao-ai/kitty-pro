@@ -529,7 +529,7 @@ fn rule_list(
         .border_color(move || base_theme().border)
         .bg(move || base_theme().card)
         .child(
-            virtual_list(
+            list(
                 move || visible_rule_ids(store, supported).len(),
                 move |at| {
                     let rule = computed(move || {
@@ -1065,7 +1065,7 @@ fn dns_list(store: AppStore) -> impl IntoElement {
         .border_color(move || base_theme().border)
         .bg(move || base_theme().card)
         .child(
-            virtual_list(
+            list(
                 move || store.dns_overrides().len(),
                 move |at| {
                     let item = computed(move || store.dns_overrides().get(at.index()).cloned());

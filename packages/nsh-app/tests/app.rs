@@ -3507,7 +3507,12 @@ fn english_holds_in_the_surfaces_a_page_sweep_cannot_open() {
             panic!("the {picker} picker did not open: {marker} never appeared")
         });
         look(&mut app, "rule picker popup");
-        app.press(&format!("role:combobox[{picker}]")).unwrap();
+        // NSH 0.9 places the dropdown over its trigger when the sheet leaves no
+        // room below, so pressing the trigger again would choose the item under
+        // it. Escape is the documented way to close the list without choosing.
+        app.press_key("Escape").unwrap();
+        app.wait_for_gone(marker, std::time::Duration::from_secs(2))
+            .unwrap_or_else(|_| panic!("the {picker} picker did not close on Escape"));
     }
     // The routing form is a modal sheet now, so the tab bar is under its backdrop.
     app.press("Cancel").unwrap();

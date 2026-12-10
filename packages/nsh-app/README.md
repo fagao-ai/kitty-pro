@@ -781,7 +781,7 @@ than passed in as a prop by each entry point — there is one binary here, and i
 the window it is in. And the copy goes through NSH's system clipboard instead of forking `pbcopy`:
 the report is meant for a bug report or a chat window, which is what the system clipboard is for.
 That difference is visible in the tests. `copy_proxy_environment_variables` shells out, so pressing
-it in a test would overwrite whoever runs them; `set_clipboard` is served from the engine's own
+it in a test would overwrite whoever runs them; `set_clipboard_text` is served from the engine's own
 clipboard under `Headless`, so `copying_the_report_puts_the_whole_text_on_the_clipboard` presses it
 and reads the text back — the only copy action in this crate that is safe to press and worth
 asserting on.

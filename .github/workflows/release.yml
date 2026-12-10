@@ -48,7 +48,7 @@ env:
   # what a tag builds: `scripts/setup-nsh.sh` compares the two versions and fails
   # the job rather than publishing an artifact whose runtime and Rust half disagree.
   # Bumping this means bumping the crates in the same commit.
-  NSH_VERSION: "v0.8.1"
+  NSH_VERSION: "v0.9.0"
 
 jobs:
   desktop:
@@ -384,8 +384,17 @@ jobs:
               # makes it. It fails on a volume that comes out empty or unsigned, the
               # way the check below fails on an archive with no executable in it.
               bundle="$(find . -maxdepth 1 -type d -name '*.app' -print -quit)"
-              test -n "$bundle"
-              test -f "$archive.tar.gz"
+              if [[ -z $bundle ]]; then
+                echo "no .app bundle under $(pwd):" >&2
+                ls -la >&2
+                exit 1
+              fi
+              if [[ ! -f "$archive.tar.gz" ]]; then
+                echo "missing update archive $archive.tar.gz:" >&2
+                ls -la >&2
+                exit 1
+              fi
+              set -x
               "$GITHUB_WORKSPACE/scripts/build-dmg.sh" -o "$archive.dmg" "$bundle"
               # Keep `._*` AppleDouble files out of the zip too: Finder can merge
               # them back, but `unzip` and NSH's installer leave them inside the

@@ -100,6 +100,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
+echo "dmg: staging $bundle" >&2
 ditto "$bundle" "$staging/$(basename "$bundle")"
 # The drop target. A relative link would name nothing once the image is mounted at a
 # different path, so it points where every Mac keeps its applications.
@@ -111,6 +112,7 @@ ln -s /Applications "$staging/Applications"
 # in 5s, UDBZ 33 MB in 9s. Bzip is the smallest and the one not chosen: six
 # megabytes off a thirty-nine megabyte download is not worth doubling the build's
 # time, and nothing about mounting or installing the image is faster for it.
+echo "dmg: creating $out" >&2
 hdiutil create -quiet -volname "$app_name" -srcfolder "$staging" -format UDZO -ov "$out"
 
 # --- verify the image a user would receive ---------------------------------------
@@ -118,6 +120,7 @@ hdiutil create -quiet -volname "$app_name" -srcfolder "$staging" -format UDZO -o
 # `-mountpoint` rather than the volume name: the volume is `Kitty Pro`, and a path
 # with a space in it is exactly the thing that survives quoting in a script and not
 # in the parse of `hdiutil attach`'s own tab-separated report.
+echo "dmg: mounting $out" >&2
 hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mount_point" "$out"
 
 mounted="$(find "$mount_point" -maxdepth 1 -type d -name '*.app' -print -quit)"
@@ -138,6 +141,7 @@ executable="$(find "$mounted/Contents/MacOS" -type f -perm -u+x -print -quit)"
     echo "error: the image has no Applications shortcut to drag onto" >&2
     exit 1
 }
+echo "dmg: verifying the mounted bundle's signature" >&2
 codesign --verify --deep --strict "$mounted"
 
 printf 'dmg: %s (%s bytes)\n' "$out" "$(wc -c <"$out" | tr -d ' ')"

@@ -2587,7 +2587,7 @@ impl AppStore {
     pub fn copy_diagnostic_report(self) {
         let text = crate::domain::diagnostic_report(&self.diagnostic_facts());
         self.work(async move {
-            match set_clipboard(text).await {
+            match set_clipboard_text(text).await {
                 ClipboardWrite::Written | ClipboardWrite::Requested => {
                     self.feedback.success("诊断信息已复制到剪贴板")
                 }

@@ -251,7 +251,7 @@ fn buffer_note(store: AppStore) -> String {
 
 fn log_list(
     store: AppStore,
-    list: ElementRef,
+    list_ref: ElementRef,
     unseen: Signal<usize>,
     following: Signal<bool>,
 ) -> impl IntoElement {
@@ -267,7 +267,7 @@ fn log_list(
         // The column names belong to the desktop table; the phone row carries its own words.
         .child(when(is_desktop, header_row))
         .child(
-            virtual_list(
+            list(
                 move || rows.with(Vec::len),
                 move |at| {
                     let entry = computed(move || rows.with(|rows| rows.get(at.index()).cloned()));
@@ -300,7 +300,7 @@ fn log_list(
             ))
             .flex_1()
             .min_h(px(0.0))
-            .element_ref(&list)
+            .element_ref(&list_ref)
             .on_scroll(move |event: &ScrollEvent| {
                 // Parked at the top means following: the newest row is already in view, so
                 // a row arriving above it costs the reader nothing.
@@ -315,7 +315,7 @@ fn log_list(
         )
         .child(when(
             move || unseen.get() > 0,
-            move || jump_to_latest(list, unseen, following),
+            move || jump_to_latest(list_ref, unseen, following),
         ))
 }
 

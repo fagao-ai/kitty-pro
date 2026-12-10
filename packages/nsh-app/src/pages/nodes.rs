@@ -271,7 +271,7 @@ fn node_list(store: AppStore) -> impl IntoElement {
             move || controls::empty_state("没有匹配的节点", "换个关键词，或先刷新订阅。"),
         ))
         .child(
-            virtual_list(
+            list(
                 move || rows.with(|list| list.len()),
                 move |at| {
                     // A cell shows other rows as it is reused, so what a row displays comes
