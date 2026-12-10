@@ -1,8 +1,8 @@
 {
   "name": "Kitty Pro",
   "id": "com.kitty.pro",
-  "version": "1.0.26",
-  "build": 1000026,
+  "version": "1.0.27",
+  "build": 1000027,
   "updater": {
     "github": "fagao-ai/kitty-pro"
   },
