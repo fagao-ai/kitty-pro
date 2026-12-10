@@ -641,7 +641,10 @@ impl AppStore {
             // decided after they have landed. Inside this task rather than in the shell's
             // effect: the effect runs before the read completes, and a decision made there
             // would see the default `false` and stand down on every launch.
-            self.maybe_autostart();
+            // It also needs the core's actual state. The shell starts the status read in
+            // parallel; if it has not applied yet, `connected` still holds its default and
+            // the restore would mistake an already-running core for an offline one.
+            self.maybe_autostart().await;
         });
     }
 
@@ -2349,7 +2352,9 @@ impl AppStore {
     /// The launch-time restore: start the core when the user asked for it, then point the
     /// system proxy at it when that is also asked for.
     ///
-    /// Called once per session from the shell's boot effect, after the profile has landed.
+    /// Called once per session after the profile and a status read have landed. The status
+    /// read settles the `connected` race against the shell's parallel boot read; without it
+    /// an externally running core could look offline and be started a second time.
     /// The decision is [`domain::restore_on_login_decision`]'s; what is here is the machinery
     /// around it — the one-shot flag, the start itself, the retries, and the order the system
     /// proxy is applied in.
@@ -2370,10 +2375,11 @@ impl AppStore {
     /// proxy at all. Retries cover the boot race (the network is not up yet); they stop at
     /// [`domain::RESTORE_RETRY_DELAYS`]' end rather than retrying for ever, so a genuinely
     /// broken config does not keep knocking.
-    pub fn maybe_autostart(self) {
+    async fn maybe_autostart(self) {
         if self.restore_attempted.get_untracked() {
             return;
         }
+        self.refresh_status().await;
         let decision = crate::domain::restore_on_login_decision(
             self.restore_on_login.get_untracked(),
             self.connected.get_untracked(),
