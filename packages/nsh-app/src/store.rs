@@ -904,20 +904,29 @@ impl AppStore {
     /// One status read, used on first paint and by the "重新检测" action.
     pub fn refresh_status(self) {
         self.work(async move {
-            match backend::core_status().await {
-                Ok(status) => {
-                    let running = status.state == "running";
-                    self.apply_core_status(status, running);
-                    if running {
-                        self.start_polling();
-                    }
-                }
-                Err(error) => {
-                    self.core_state.set("unavailable".to_owned());
-                    self.core_note.set(Some(error.to_string()));
+            self.read_core_status().await;
+        });
+    }
+
+    /// The awaited half of [`refresh_status`].
+    ///
+    /// Most callers want the spawn-and-return form above. The login restore is the exception:
+    /// it has to see the answer before it decides whether an already-running core is a reason
+    /// to stand down, so it awaits this instead of starting another background read.
+    async fn read_core_status(self) {
+        match backend::core_status().await {
+            Ok(status) => {
+                let running = status.state == "running";
+                self.apply_core_status(status, running);
+                if running {
+                    self.start_polling();
                 }
             }
-        });
+            Err(error) => {
+                self.core_state.set("unavailable".to_owned());
+                self.core_note.set(Some(error.to_string()));
+            }
+        }
     }
 
     fn apply_core_status(self, status: ApiCoreStatus, connected: bool) {
@@ -2379,7 +2388,7 @@ impl AppStore {
         if self.restore_attempted.get_untracked() {
             return;
         }
-        self.refresh_status().await;
+        self.read_core_status().await;
         let decision = crate::domain::restore_on_login_decision(
             self.restore_on_login.get_untracked(),
             self.connected.get_untracked(),
